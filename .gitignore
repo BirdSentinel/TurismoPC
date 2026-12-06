@@ -1,0 +1,11 @@
+# Your own game files and local state
+/data/
+/saves/
+*.log
+
+# Build outputs, generated sources and downloaded libraries
+/pc/build/
+/pc/generated/
+/pc/vendor/
+/pc/dist/
+__pycache__/
