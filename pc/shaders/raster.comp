@@ -1,7 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // Tile rasterizer. One invocation owns one destination pixel and replays,
-// in submission order, every command binned to its 32x32 tile. Ordering,
+// in submission order, every command binned to its 16x16 tile. Ordering,
 // blending and mask tests therefore match serial drawing exactly.
 #include "common.glsl"
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -15,7 +15,7 @@ layout(push_constant) uniform Push {
     uint64_t bounds; // ivec4 x0, y0, x1, y1 per command
     int dst_width, dst_height;
     int origin_x, origin_y, region_w, region_h;
-    int bins_x, pad;
+    int bins_x, opaque_scan;
 } pc;
 
 Words W;
@@ -195,10 +195,26 @@ void main() {
     Uints offsets = Uints(pc.offsets), bins = Uints(pc.bins);
     Bounds B = Bounds(pc.bounds);
     Pixels dst = Pixels(pc.dst);
-    uint bin = uint(((y - pc.origin_y) >> 5) * pc.bins_x + ((x - pc.origin_x) >> 5));
+    uint bin = uint(((y - pc.origin_y) >> 4) * pc.bins_x + ((x - pc.origin_x) >> 4));
     uint begin = offsets.v[bin], end = offsets.v[bin + 1u];
+    if (begin == end) return;
     uint index = uint(y) * uint(pc.dst_width) + uint(x);
     uint pixel = uint(dst.p[index]), original = pixel;
+    // An untextured, opaque primitive that passes coverage replaces the whole
+    // pixel, including its mask bit. Earlier commands cannot affect the result.
+    // Search backwards only for long lists; preserve forward blend/mask order.
+    if (pc.opaque_scan != 0 && end - begin >= 8u) for (uint i = end; i > begin; ) {
+        --i;
+        uint c = bins.v[i], base = c * CMD_WORDS;
+        ivec4 b = B.b[c];
+        if (x < b.x || y < b.y || x > b.z || y > b.w) continue;
+        uint flags = W.w[base + W_FLAGS], kind = flags & 15u;
+        if ((flags & (F_TEXTURED | F_BLEND | F_CHECK_MASK)) != 0u) continue;
+        if (kind == KIND_RECT || ((kind == KIND_TRI_FLOAT || kind == KIND_TRI_Q12) && inside_triangle(c, flags, x, y))) {
+            begin = i;
+            break;
+        }
+    }
     for (uint i = begin; i < end; ++i) {
         uint c = bins.v[i], base = c * CMD_WORDS;
         ivec4 b = B.b[c];

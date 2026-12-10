@@ -123,6 +123,7 @@ OptionsAction run_options_screen(Platform& platform,const std::filesystem::path&
     // Open on the profile player 1 is actually driving with, so a remap hits
     // the live bindings: any SDL gamepad reads the analog (DualShock) profile.
     unsigned profile=live_controller_profile(platform);bool capture=false;
+    std::array<bool,4> capture_axis_ready{};
     std::unique_ptr<MenuAudio> owned_audio;
     if(!options.audio){owned_audio=std::make_unique<MenuAudio>(InstrumentSoundBank(Archive(read_file(data/"SOUND.DAT")).extract(0)),10922);platform.clear_audio();}
     auto& audio=options.audio?*options.audio:*owned_audio;
@@ -151,7 +152,23 @@ OptionsAction run_options_screen(Platform& platform,const std::filesystem::path&
             auto edit=[&](unsigned selected,int key){return negcon?settings.controllers.edit_negcon(player,selected,key):settings.controllers.edit(player,profile%2,selected,key);};
             if(capture){
                 if(input.trig&Start)capture=false;
-                else for(int key=4;key<16;++key)if(input.trig&(1u<<key)){changed=edit(row,key);capture=false;break;}
+                else {
+                    if(!negcon && profile%2 && (row==3 || row==4)){
+                        auto pad=platform.pad(player);
+                        const std::uint8_t axes[]={pad.right_x,pad.right_y,pad.left_x,pad.left_y};
+                        for(unsigned axis=0;axis<4;++axis){
+                            auto value=axes[axis];
+                            if(value>=96 && value<=160)capture_axis_ready[axis]=true;
+                            if(capture_axis_ready[axis] && (value<64 || value>192)){
+                                changed=settings.controllers.bind_pedal_axis(player,row,axis,value>192);
+                                capture=false;break;
+                            }
+                        }
+                    }
+                    // Stick navigation creates virtual D-pad presses; these
+                    // must not turn a captured analog pedal into a button.
+                    if(capture)for(int key=4;key<16;++key)if(input.trig&platform.pad().buttons&(1u<<key)){changed=edit(row,key);capture=false;break;}
+                }
             }else if(input.trig&(Triangle|Square)){editing=false;play_sound(3);}
             else {
                 unsigned rows=negcon?12:11;
@@ -171,7 +188,12 @@ OptionsAction run_options_screen(Platform& platform,const std::filesystem::path&
                         play_sound(action==NegconScreenAction::Unavailable?6:3);
                         previous=buttons_now();repeat.fill(0);deadline=SDL_GetTicksNS();
                     }
-                    else if(row>=3 && row<=10)capture=true;
+                    else if(row>=3 && row<=10){
+                        capture=true;
+                        auto pad=platform.pad(player);
+                        const std::uint8_t axes[]={pad.right_x,pad.right_y,pad.left_x,pad.left_y};
+                        for(unsigned axis=0;axis<4;++axis)capture_axis_ready[axis]=axes[axis]>=96 && axes[axis]<=160;
+                    }
                 }
             }
             if(changed){play_sound(5);if(options.changed)options.changed(settings);}
@@ -205,7 +227,7 @@ OptionsAction run_options_screen(Platform& platform,const std::filesystem::path&
                     else if(profile>=4 && code>=17 && code<=19)value=code==17?"I":code==18?"II":"L";
                     else if((row==3 || row==4) && code>=16 && code<20){
                         constexpr const char* directions[][2]={{"R stick left","R stick right"},{"R stick up","R stick down"},{"L stick left","L stick right"},{"L stick up","L stick down"}};
-                        value=directions[code-16][(row==4)^(bytes[39]>=5)];}
+                        value=directions[code-16][bytes[36+(row-3)*2]>=128];}
                     if(profile>=4 && row==2 && code==16)value="Twist";
                     drawing.font.draw(1,176,64+row*14,value);}
                 const char* profile_names[]={"P1 Digital","P1 Analog","P2 Digital","P2 Analog","P1 neGcon","P2 neGcon"};
@@ -220,7 +242,8 @@ OptionsAction run_options_screen(Platform& platform,const std::filesystem::path&
         // "Configuration 2" with its number advanced, so the page follows the game text.
         if(page==graphics_page){if(!title.empty() && title.back()=='2')title.back()='3';else title="Configuration 3";}
         drawing.font.draw(2,(320-drawing.font.width(2,title))/2,page==2?44:50,title);
-        drawing.font.draw(1,16,page==2?228:225,capture?"Press new button. Start: Cancel":editing?(page==2?"X: Bind   LEFT/RIGHT: Axis   Triangle: Back":"LEFT/RIGHT: Change   Triangle: Back"):"LEFT/RIGHT: Page   X: Edit   Triangle: Exit");
+        const bool pedal_capture=capture && profile<4 && profile%2 && (menus[2].selected==3 || menus[2].selected==4);
+        drawing.font.draw(1,16,page==2?228:225,capture?(pedal_capture?"Move either stick / button. Start: Cancel":"Press new button. Start: Cancel"):editing?(page==2?"X: Bind   LEFT/RIGHT: Axis   Triangle: Back":"LEFT/RIGHT: Change   Triangle: Back"):"LEFT/RIGHT: Page   X: Edit   Triangle: Exit");
         auto pcm=audio.frame();if(platform.queued_audio_frames()>4410)platform.clear_effects();platform.queue_audio(pcm);
         if(options.observe_audio)options.observe_audio(frame,pcm);
         platform.present_display(renderer,0,0,320,240);Image image;auto shown=[&]()->const Image&{if(image.pixels.empty())image=renderer.read_display(0,0,320,240);return image;};

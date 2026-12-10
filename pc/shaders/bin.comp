@@ -1,6 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// Binning: one workgroup per 32x32 tile writes, in submission order, the
+// Binning: one workgroup per 16x16 tile writes, in submission order, the
 // indices of the commands whose bounds touch the tile. The CPU sized every
 // tile's list (offsets) with the same overlap test. Fallback for devices
 // without subgroup ballots (bin_ballot.comp).
@@ -23,14 +23,14 @@ void main() {
     Uints bins = Uints(pc.bins), offsets = Uints(pc.offsets);
     uint bin = gl_WorkGroupID.y * uint(pc.bins_x) + gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
     int bx = int(gl_WorkGroupID.x), by = int(gl_WorkGroupID.y);
-    int rx0 = pc.origin_x + bx * 32, ry0 = pc.origin_y + by * 32;
-    int rx1 = min(rx0 + 31, pc.origin_x + pc.region_w - 1), ry1 = min(ry0 + 31, pc.origin_y + pc.region_h - 1);
+    int rx0 = pc.origin_x + bx * 16, ry0 = pc.origin_y + by * 16;
+    int rx1 = min(rx0 + 15, pc.origin_x + pc.region_w - 1), ry1 = min(ry0 + 15, pc.origin_y + pc.region_h - 1);
     uint out_index = offsets.v[bin];
     for (uint first = 0u; first < pc.count; first += 256u) {
         uint i = first + lane, flag = 0u;
         if (i < pc.count) {
             ivec4 b = B.b[i];
-            flag = (b.x <= rx1 && b.z >= rx0 && b.y <= ry1 && b.w >= ry0) ? 1u : 0u;
+            flag = (b.x <= b.z && b.y <= b.w && b.x <= rx1 && b.z >= rx0 && b.y <= ry1 && b.w >= ry0) ? 1u : 0u;
         }
         sums[lane] = flag;
         barrier();

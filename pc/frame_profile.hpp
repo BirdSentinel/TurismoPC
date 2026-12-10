@@ -10,12 +10,12 @@ namespace turismo {
 enum class ProfileSection : unsigned {
     Frame, Setup, Sky, Road, Cars, QueueDraw, Mirror, Hud, Present,
     FlushConvert, BackendDraw, FenceWait, Acquire, QueueSubmit, QueuePresent,
-    GpuTime, GpuBin, GpuRaster, DrawSort, DrawSubmit, RoadVisibility, RoadBlocks, RoadConcat, RoadScene, CountJobs, CountPrimitives,
+    GpuTime, GpuUpload, GpuRaster, DrawSort, DrawSubmit, RoadVisibility, RoadBlocks, RoadConcat, RoadScene, CountJobs, CountPrimitives,
     Count
 };
 inline const char* profile_section_name(ProfileSection s) {
     static const char* names[] = {"frame", "setup", "sky", "road", "cars", "queue.draw", "mirror", "hud", "present",
-                                  "  flush/convert", "  backend.draw", "  fence wait", "  acquire", "  queue submit", "  queue present", "gpu busy (per submit)", "  gpu bin", "  gpu raster",
+                                  "  flush/convert", "  backend.draw", "  fence wait", "  acquire", "  queue submit", "  queue present", "gpu busy (per submit)", "  gpu upload", "  gpu raster",
                                   "  draw sort", "  draw submit", "  road visibility", "  road blocks", "  road concat", "  road scene", "#jobs", "#primitives"};
     return names[unsigned(s)];
 }

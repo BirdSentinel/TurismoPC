@@ -641,18 +641,20 @@ ModelDrawStats append_road(ModelDrawQueue& queue,const RaceCourseAssets& assets,
     };
     auto& pool=road_queue_pool();
     std::unique_lock pooled(pool.lock,std::try_to_lock);
-    if(view.draw_distance>1 && items>16 && PrimitiveRenderer::parallel_draw()){
-        // Extended draw distance multiplies the block and object count: build
-        // contiguous runs of them on worker threads, then append the runs in
-        // the original order so ties sort exactly as in the serial path.
+    if(items>=8 && PrimitiveRenderer::parallel_draw()){
+        // Original-resolution races also spend substantial time building road
+        // geometry. Use independent contiguous runs at every resolution, with
+        // enough objects per task to amortize scheduling and concatenation.
+        // Merge in original order so equal-depth drawing is unchanged.
         static const std::size_t threads=std::max(1u,std::thread::hardware_concurrency());
-        const std::size_t chunks=std::min(items,threads*4),per=(items+chunks-1)/chunks;
+        const std::size_t chunks=view.draw_distance>1?std::min(items,threads*4):std::min((items+3)/4,threads);
+        const std::size_t per=(items+chunks-1)/chunks;
         std::vector<ModelDrawQueue> local;
         auto& queues=pooled.owns_lock()?pool.queues:local;
         if(queues.size()<chunks)queues.resize(chunks);
         std::vector<ModelDrawStats> stats(chunks);
         std::vector<std::size_t> order(chunks);for(std::size_t c=0;c<chunks;++c)order[c]=c;
-        std::for_each(std::execution::par,order.begin(),order.end(),[&](std::size_t c){
+        std::for_each(std::execution::par, order.begin(),order.end(),[&](std::size_t c){
             queues[c].clear();
             for(std::size_t k=c*per;k<std::min(items,(c+1)*per);++k){auto s=item(k,queues[c]);
                 stats[c].primitives+=s.primitives;stats[c].triangles+=s.triangles;stats[c].near_clipped+=s.near_clipped;stats[c].culled+=s.culled;}

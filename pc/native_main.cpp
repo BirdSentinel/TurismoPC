@@ -34,6 +34,7 @@
 #include <string>
 #include <fstream>
 #include "render_settings.hpp"
+#include "frame_profile.hpp"
 
 using namespace turismo;
 namespace {
@@ -116,6 +117,9 @@ int main(int argc, char** argv) {
         std::filesystem::path data, assets, capture, save_file,negcon_config,options_file;
         bool boot_test = false, smoke_test = false, arcade_smoke = false;
         bool list_controllers=false;
+        unsigned benchmark_frames=0;
+        bool benchmark_wide=false;
+        std::optional<int> benchmark_resolution;
         std::optional<unsigned> license_test;
         std::optional<GeometryMode> geometry_override;
         for (int i = 1; i < argc; ++i) {
@@ -129,11 +133,15 @@ int main(int argc, char** argv) {
             else if (arg == "--save-file" && i+1 < argc) save_file = argv[++i];
             else if (arg == "--negcon-config" && i+1 < argc) negcon_config=argv[++i];
             else if (arg == "--list-controllers") list_controllers=true;
+            else if (arg == "--render-benchmark" && i+1 < argc){auto value=std::string(argv[++i]);std::size_t end=0;auto frames=std::stoul(value,&end);if(end!=value.size() || frames<1 || frames>100000)throw std::invalid_argument("Benchmark frames must be 1..100000");benchmark_frames=static_cast<unsigned>(frames);}
+            else if (arg == "--benchmark-resolution" && i+1 < argc){int lines;if(!parse_race_resolution(argv[++i],lines))throw std::invalid_argument("Invalid benchmark resolution");benchmark_resolution=lines;}
+            else if (arg == "--benchmark-wide")benchmark_wide=true;
             else if (arg == "--geometry" && i+1 < argc){GeometryMode mode;if(!parse_geometry_mode(argv[++i],mode))throw std::invalid_argument("--geometry must be ps1 or fixed");geometry_override=mode;}
             else if (arg == "--license-test" && i+1 < argc){auto value=std::string(argv[++i]);std::size_t end=0;auto id=std::stoul(value,&end);if(end!=value.size() || id>=24)throw std::invalid_argument("License test index must be 0..23");license_test=static_cast<unsigned>(id);}
-            else throw std::runtime_error("Usage: turismo [--data DIR] [--boot-test --assets DIR] [--smoke-test] [--arcade-smoke-test] [--capture DIR] [--save-file FILE] [--license-test 0..23] [--negcon-config FILE] [--list-controllers] [--geometry ps1|fixed]");
+            else throw std::runtime_error("Usage: turismo [--data DIR] [--boot-test --assets DIR] [--smoke-test] [--arcade-smoke-test] [--capture DIR] [--save-file FILE] [--license-test 0..23] [--negcon-config FILE] [--list-controllers] [--geometry ps1|fixed] [--render-benchmark FRAMES]");
         }
-        interactive_run=!(boot_test || smoke_test || arcade_smoke || list_controllers);
+        interactive_run=!(boot_test || smoke_test || arcade_smoke || list_controllers || benchmark_frames);
+        if((benchmark_resolution || benchmark_wide) && !benchmark_frames)throw std::invalid_argument("Benchmark options require --render-benchmark");
         const char* executable_directory=SDL_GetBasePath();
         if(!executable_directory)throw std::runtime_error(SDL_GetError());
         const auto executable_root=std::filesystem::u8path(executable_directory);
@@ -162,7 +170,7 @@ int main(int argc, char** argv) {
         if (!capture.empty()) std::filesystem::create_directories(capture);
         // Smoke routes inject a fixed keyboard timeline. Physical controllers
         // must not change its menu selection while the user is playing.
-        if(boot_test || smoke_test || arcade_smoke)
+        if(boot_test || smoke_test || arcade_smoke || benchmark_frames)
             for(auto hint:{SDL_HINT_JOYSTICK_HIDAPI,SDL_HINT_XINPUT_ENABLED,SDL_HINT_JOYSTICK_RAWINPUT,SDL_HINT_JOYSTICK_DIRECTINPUT,SDL_HINT_JOYSTICK_WGI})SDL_SetHint(hint,"0");
         // --geometry overrides graphics.cfg for this run.
         // All user files live in <game root>/saves (beside data/). Interactive
@@ -185,7 +193,37 @@ int main(int argc, char** argv) {
         }
         load_render_settings(graphics_config);
         if(geometry_override)set_geometry_mode(*geometry_override);
+        if(benchmark_frames){
+            SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER,"dummy",SDL_HINT_OVERRIDE);
+            set_renderer_kind(RendererKind::Vulkan);set_vsync_enabled(false);set_fullscreen_enabled(false);
+        }
+        if(benchmark_resolution)set_race_resolution(*benchmark_resolution);
+        if(benchmark_wide)set_aspect_mode(AspectMode::Wide);
         Platform platform("Gran Turismo");
+        if(benchmark_frames){
+            if(platform.active_renderer()!=RendererKind::Vulkan)throw std::runtime_error("Benchmark requires Vulkan; software fallback is not a GPU measurement");
+            if(benchmark_wide){
+                int count=0;auto windows=SDL_GetWindows(&count);
+                if(!windows || count!=1){SDL_free(windows);throw std::runtime_error("Benchmark window unavailable");}
+                const bool sized=SDL_SetWindowSize(windows[0],960,540) && SDL_SyncWindow(windows[0]);
+                SDL_free(windows);if(!sized)throw std::runtime_error(SDL_GetError());
+            }
+            SystemData system(data);RaceOptions options;options.fast=true;options.max_frames=benchmark_frames+120;options.opponent_seed=12345;
+            options.before_frame=[&](unsigned frame){
+                if(!capture.empty() && (frame==121 || frame==options.max_frames))platform.save_frame(capture/("race-"+std::to_string(frame-1)+".bmp"));
+                if(frame==121){frame_profile().reset();frame_profile_enable(true);}
+            };
+            auto result=run_race(platform,data,resolve_race(system,ArcadeRaceSelection{}),options);
+            frame_profile_enable(false);
+            auto& profile=frame_profile();auto frames=profile.calls[unsigned(ProfileSection::Frame)].load();
+            std::cout<<"Render benchmark: "<<frames<<" frames, resolution="<<race_resolution_name(race_resolution())<<" (120 warmup ticks, fixed physics, VSync off)\n";
+            auto [window_width,window_height]=platform.output_size();
+            auto layout=race_frame_layout(window_width,window_height);
+            std::cout<<"Render target: "<<layout.width<<'x'<<layout.height<<", geometry="<<geometry_mode_name(geometry_mode())<<'\n';
+            for(unsigned i=0;i<unsigned(ProfileSection::Count);++i){auto calls=profile.calls[i].load();if(!calls)continue;
+                std::cout<<profile_section_name(ProfileSection(i))<<": "<<double(profile.ns[i].load())/1e6/std::max<std::uint64_t>(1,frames)<<" ms/frame, calls="<<calls<<'\n';}
+            return result==RaceAction::FrameLimit?0:1;
+        }
         if(list_controllers){
             int count=0;auto ids=SDL_GetJoysticks(&count);
             for(int i=0;i<count;++i){auto joystick=SDL_OpenJoystick(ids[i]);if(!joystick)continue;

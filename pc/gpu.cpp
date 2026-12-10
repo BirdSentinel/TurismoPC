@@ -898,6 +898,7 @@ void PrimitiveRenderer::triangle_precise(const Vertex* iv, const PreciseVertex* 
     }
 }
 void PrimitiveRenderer::submit(std::span<const std::uint32_t> words, std::span<const PreciseVertex> precise) {
+    if(dry_){submit(words);return;}
     if (precise.size() != 3 || words.empty()) { submit(words); return; }
     const auto command = words[0];
     const auto op = command >> 24;
@@ -952,6 +953,22 @@ void PrimitiveRenderer::submit(std::span<const std::uint32_t> words) {
         case 0xe6: force_mask_ = (command & 1) != 0; check_mask_ = (command & 2) != 0; continue;
         }
         bool textured = (op & 4) != 0, blend = (op & 2) != 0, raw = (op & 1) != 0;
+        if(dry_){
+            // The serial prefix pass needs state changes, not a second vertex
+            // decode/clip pass. Texture page comes from the second vertex UV.
+            std::size_t count=0;
+            if(op>=0x20 && op<=0x3f){
+                const unsigned vertices=(op&8)?4:3;
+                count=vertices*(1+unsigned(textured))+((op&16)?vertices-1:0);
+                if(count>words.size()-pos)throw std::runtime_error("Truncated primitive");
+                if(textured)page_=(page_&~0x1ffu)|((words[pos+3+((op&16)?1:0)]>>16)&0x1ff);
+            }else if(op>=0x60 && op<=0x7f)count=1+unsigned(textured)+(((op>>3)&3)==0);
+            else if(op==0x40 || op==0x42)count=2;
+            if(count){
+                if(count>words.size()-pos)throw std::runtime_error("Truncated primitive");
+                pos+=count;continue;
+            }
+        }
         if (op == 0x40 || op == 0x42) {
             auto a=next(), b=next();
             int x=sign11(a)+offset_x_, y=sign11(a>>16)+offset_y_;

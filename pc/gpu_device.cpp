@@ -26,6 +26,13 @@ GpuRect unite(const GpuRect& a, const GpuRect& b) {
 // Keeps a short list of rectangles; beyond it everything merges into one.
 void remember(std::vector<GpuRect>& list, const GpuRect& r) {
     if (r.empty()) return;
+    // Texture pages and palettes repeat across hundreds of primitives. Counting
+    // duplicate rectangles toward the limit used to merge distant pages/CLUTs
+    // into a giant rectangle, spuriously overlapping the display framebuffer
+    // and forcing a GPU flush every few triangles.
+    auto contains=[](const GpuRect& a,const GpuRect& b){return a.x0<=b.x0 && a.y0<=b.y0 && a.x1>=b.x1 && a.y1>=b.y1;};
+    for(const auto& item:list)if(contains(item,r))return;
+    list.erase(std::remove_if(list.begin(),list.end(),[&](const GpuRect& item){return contains(r,item);}),list.end());
     if (list.size() < 16) { list.push_back(r); return; }
     GpuRect all = r;
     for (const auto& item : list) all = unite(all, item);
@@ -37,15 +44,17 @@ bool any_overlap(const std::vector<GpuRect>& list, const GpuRect& r) {
 }
 // VRAM areas a textured primitive can read: its texture page (as wide as
 // the colour depth needs) and its CLUT row. Horizontal wrap splits a rect.
-void footprint(unsigned page, unsigned clut, std::vector<GpuRect>& out) {
+unsigned footprint(unsigned page, unsigned clut, std::array<GpuRect,4>& out) {
+    unsigned count=0;
     const int base_x = int(page & 15) * 64, base_y = int(page & 16) * 16, depth = int((page >> 7) & 3);
     const int width = depth == 0 ? 64 : depth == 1 ? 128 : 256;
     auto add = [&](int x, int y, int w, int h) {
-        if (x + w <= 1024) out.push_back({x, y, x + w - 1, y + h - 1});
-        else { out.push_back({x, y, 1023, y + h - 1}); out.push_back({0, y, x + w - 1025, y + h - 1}); }
+        if (x + w <= 1024) out[count++]={x, y, x + w - 1, y + h - 1};
+        else { out[count++]={x, y, 1023, y + h - 1}; out[count++]={0, y, x + w - 1025, y + h - 1}; }
     };
     add(base_x, base_y, width, 256);
     if (depth < 2) add(int(clut & 63) * 16, int((clut >> 6) & 511), depth == 0 ? 16 : 256, 1);
+    return count;
 }
 // Edge functions E = C + A*X + B*Y for the edges (b,c), (c,a), (a,b) of a
 // counter-clockwise triangle in fixed point (s units per pixel), sampled at
@@ -109,6 +118,13 @@ GpuCommand convert(const PrimitiveRenderer::TargetCommand& t) {
         c.set_float(GpuCommand::Data + 2, float(t.lx1)); c.set_float(GpuCommand::Data + 3, float(t.ly1));
         c.set_int(GpuCommand::Data + 4, t.thickness);
         c.set_int(GpuCommand::Data + 5, std::max(1, int(std::ceil(std::max(std::abs(t.lx1 - t.lx0), std::abs(t.ly1 - t.ly0))))));
+        // A line only touches boxes around its segment, not the whole viewport.
+        // Keep a conservative guard for float conversion/rounding in the shader.
+        set_bounds(c,
+            int(std::max(double(t.x0),std::floor(std::min(t.lx0,t.lx1))-t.thickness-2)),
+            int(std::max(double(t.y0),std::floor(std::min(t.ly0,t.ly1))-t.thickness-2)),
+            int(std::min(double(t.x1),std::ceil(std::max(t.lx0,t.lx1))+t.thickness+2)),
+            int(std::min(double(t.y1),std::ceil(std::max(t.ly0,t.ly1))+t.thickness+2)));
         break;
     }
     c.w[GpuCommand::Flags] = flags;
@@ -250,8 +266,8 @@ void PrimitiveRenderer::flush_gpu() {
 void PrimitiveRenderer::queue_vram(GpuCommand& c, bool textured, unsigned clut) {
     const GpuRect written{c.x0(), c.y0(), c.x1(), c.y1()};
     if (written.empty()) return;
-    std::vector<GpuRect> reads;
-    if (textured) footprint(page_, clut, reads);
+    std::array<GpuRect,4> read_storage;
+    auto reads=std::span<const GpuRect>(read_storage.data(),textured?footprint(page_,clut,read_storage):0);
     bool hazard = any_overlap(gpu_sampled_, written);
     for (const auto& r : reads) hazard = hazard || any_overlap(gpu_written_, r);
     if (hazard) flush_gpu();

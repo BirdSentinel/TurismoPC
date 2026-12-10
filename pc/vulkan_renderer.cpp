@@ -1,6 +1,7 @@
 #include "vulkan_renderer.hpp"
 #include "render_settings.hpp"
 #include "frame_profile.hpp"
+#include "gpu_bins.hpp"
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <SDL3/SDL_vulkan.h>
@@ -50,10 +51,10 @@ struct Buffer {
 };
 struct RasterPush {
     std::uint64_t commands, bins, offsets, dst, vram, bounds;
-    std::int32_t dst_width, dst_height, origin_x, origin_y, region_w, region_h, bins_x, pad;
+    std::int32_t dst_width, dst_height, origin_x, origin_y, region_w, region_h, bins_x, opaque_scan;
 };
 struct BinPush {
-    std::uint64_t commands, bins, offsets;
+    std::uint64_t bounds, bins, offsets;
     std::uint32_t count;
     std::int32_t origin_x, origin_y, region_w, region_h, bins_x, pad0, pad1;
 };
@@ -93,7 +94,7 @@ struct VulkanRenderer::Impl {
     bool present_vsync = true;
     // Pipelines (push constants only; buffers are addressed directly).
     VkPipelineLayout compute_layout = VK_NULL_HANDLE, present_layout = VK_NULL_HANDLE;
-    VkPipeline raster = VK_NULL_HANDLE, binning = VK_NULL_HANDLE, binning_ballot = VK_NULL_HANDLE, presenting = VK_NULL_HANDLE;
+    VkPipeline raster = VK_NULL_HANDLE, binning = VK_NULL_HANDLE, presenting = VK_NULL_HANDLE;
     // Frames in flight: command buffer, upload arena and acquire semaphore.
     struct Slot {
         VkCommandPool pool = VK_NULL_HANDLE;
@@ -103,8 +104,11 @@ struct VulkanRenderer::Impl {
         std::uint64_t serial = 0;       // of its last submission, 0 = none
         bool recording = false;
         std::vector<Buffer> arena;
+        std::vector<Buffer> device_arena;
         std::size_t chunk = 0;
+        std::size_t device_chunk = 0;
         VkDeviceSize used = 0;
+        VkDeviceSize device_used = 0;
         VkQueryPool queries = VK_NULL_HANDLE; // GPU timestamps while profiling
         bool timed = false, marked = false;
         unsigned draws = 0; // timed draw() calls (3 timestamps each)
@@ -117,8 +121,8 @@ struct VulkanRenderer::Impl {
     struct SurfaceRecord { Buffer buffer; int width{}, height{}; };
     std::unordered_map<Surface, SurfaceRecord> surfaces;
     Surface next_surface = 1;
-    Buffer bins, readback;
-    std::vector<std::uint32_t> grid, offsets;
+    Buffer readback;
+    GpuBins tile_lists;
     double timestamp_period = 0; // ns per tick, 0 = no timestamps
 
     template <class F> F load_instance(const char* proc) { return reinterpret_cast<F>(get_instance_proc(instance, proc)); }
@@ -295,7 +299,7 @@ struct VulkanRenderer::Impl {
         return m;
     }
     void create_pipelines() {
-        VkPushConstantRange compute_range{VK_SHADER_STAGE_COMPUTE_BIT, 0, std::uint32_t(std::max(sizeof(RasterPush), sizeof(BinPush)))};
+        VkPushConstantRange compute_range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(RasterPush)};
         VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layout.pushConstantRangeCount = 1; layout.pPushConstantRanges = &compute_range;
         check(vkCreatePipelineLayout(device, &layout, nullptr, &compute_layout), "vkCreatePipelineLayout");
@@ -314,16 +318,14 @@ struct VulkanRenderer::Impl {
             return p;
         };
         raster = compute(spv_raster_comp, sizeof(spv_raster_comp));
-        binning = compute(spv_bin_comp, sizeof(spv_bin_comp));
-        // Subgroup-ballot binning where compute shaders support it (same output).
         VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         properties.pNext = &subgroup;
         vkGetPhysicalDeviceProperties2(physical, &properties);
         const VkSubgroupFeatureFlags needed = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT;
-        const char* ballot = SDL_getenv("TURISMO_VULKAN_BALLOT");
-        if ((subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (subgroup.supportedOperations & needed) == needed && !(ballot && *ballot == '0'))
-            binning_ballot = compute(spv_bin_ballot_comp, sizeof(spv_bin_ballot_comp));
+        const char* ballot_setting=SDL_getenv("TURISMO_VULKAN_BALLOT");
+        const bool ballot=(subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (subgroup.supportedOperations & needed)==needed && !(ballot_setting && *ballot_setting=='0');
+        binning=ballot?compute(spv_bin_ballot_comp,sizeof(spv_bin_ballot_comp)):compute(spv_bin_comp,sizeof(spv_bin_comp));
     }
     void create_present_pipeline() {
         VkAttachmentDescription color{};
@@ -495,9 +497,9 @@ struct VulkanRenderer::Impl {
                 profile.calls[unsigned(ProfileSection::GpuTime)] += 1;
                 for (unsigned i = 0; i < slot.draws; ++i) {
                     const auto* t = ticks + 3 + 3 * i;
-                    profile.ns[unsigned(ProfileSection::GpuBin)] += std::uint64_t(double(t[1] - t[0]) * timestamp_period);
+                    profile.ns[unsigned(ProfileSection::GpuUpload)] += std::uint64_t(double(t[1] - t[0]) * timestamp_period);
                     profile.ns[unsigned(ProfileSection::GpuRaster)] += std::uint64_t(double(t[2] - t[1]) * timestamp_period);
-                    profile.calls[unsigned(ProfileSection::GpuBin)] += 1; profile.calls[unsigned(ProfileSection::GpuRaster)] += 1;
+                    profile.calls[unsigned(ProfileSection::GpuUpload)] += 1; profile.calls[unsigned(ProfileSection::GpuRaster)] += 1;
                 }
             }
             slot.timed = slot.marked = false;
@@ -515,6 +517,7 @@ struct VulkanRenderer::Impl {
             wait_slot(slot);
             check(vkResetCommandPool(device, slot.pool, 0), "vkResetCommandPool");
             slot.chunk = 0; slot.used = 0;
+            slot.device_chunk = 0; slot.device_used = 0;
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             check(vkBeginCommandBuffer(slot.cmd, &begin), "vkBeginCommandBuffer");
@@ -536,31 +539,37 @@ struct VulkanRenderer::Impl {
         memory.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(slots[current].cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &memory, 0, nullptr, 0, nullptr);
     }
-    struct Allocation { const Buffer* buffer; VkDeviceSize offset; std::uint8_t* data; VkDeviceAddress address; };
+    struct Allocation { VkBuffer buffer; VkDeviceSize offset; std::uint8_t* data; VkDeviceAddress address; };
     // Upload memory valid until this slot's submission completes.
-    Allocation arena(VkDeviceSize size) {
+    Allocation arena(VkDeviceSize size, bool device_local = false) {
         cmd();
         Slot& slot = slots[current];
+        auto& buffers = device_local ? slot.device_arena : slot.arena;
+        auto& chunk = device_local ? slot.device_chunk : slot.chunk;
+        auto& used = device_local ? slot.device_used : slot.used;
         size = std::max<VkDeviceSize>(size, 4);
         for (;;) {
-            if (slot.chunk < slot.arena.size()) {
-                Buffer& b = slot.arena[slot.chunk];
-                const VkDeviceSize offset = (slot.used + 255) & ~VkDeviceSize(255);
+            if (chunk < buffers.size()) {
+                Buffer& b = buffers[chunk];
+                const VkDeviceSize offset = (used + 255) & ~VkDeviceSize(255);
                 if (offset + size <= b.size) {
-                    slot.used = offset + size;
-                    return {&b, offset, b.mapped + offset, b.address + offset};
+                    used = offset + size;
+                    return {b.buffer, offset, b.mapped ? b.mapped + offset : nullptr, b.address + offset};
                 }
-                if (slot.chunk + 1 < slot.arena.size()) { ++slot.chunk; slot.used = 0; continue; }
+                if (chunk + 1 < buffers.size()) { ++chunk; used = 0; continue; }
             }
-            const VkDeviceSize previous = slot.arena.empty() ? 0 : slot.arena.back().size;
-            slot.arena.push_back(create_buffer(std::max<VkDeviceSize>({VkDeviceSize(4) << 20, size, previous * 2}), Memory::Upload));
-            slot.chunk = slot.arena.size() - 1; slot.used = 0;
+            const VkDeviceSize previous = buffers.empty() ? 0 : buffers.back().size;
+            buffers.push_back(create_buffer(std::max<VkDeviceSize>({VkDeviceSize(4) << 20, size, previous * 2}), device_local ? Memory::Device : Memory::Upload));
+            chunk = buffers.size() - 1; used = 0;
         }
     }
     void submit_current(VkSemaphore wait, VkSemaphore signal) {
         Slot& slot = slots[current];
         if (!slot.recording) cmd();
-        if (slot.timed) vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.queries, 2);
+        if (slot.timed) {
+            if (!slot.marked) vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.queries, 1);
+            vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.queries, 2);
+        }
         check(vkEndCommandBuffer(slot.cmd), "vkEndCommandBuffer");
         VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -596,9 +605,10 @@ struct VulkanRenderer::Impl {
             surfaces.clear();
             for (auto& g : garbage) free_buffer(g.buffer);
             garbage.clear();
-            free_buffer(bins); free_buffer(readback);
+            free_buffer(readback);
             for (auto& slot : slots) {
                 for (auto& b : slot.arena) free_buffer(b);
+                for (auto& b : slot.device_arena) free_buffer(b);
                 if (slot.pool) vkDestroyCommandPool(device, slot.pool, nullptr);
                 if (slot.fence) vkDestroyFence(device, slot.fence, nullptr);
                 if (slot.acquired) vkDestroySemaphore(device, slot.acquired, nullptr);
@@ -606,7 +616,7 @@ struct VulkanRenderer::Impl {
             }
             destroy_swapchain_views();
             if (swapchain) vkDestroySwapchainKHR(device, swapchain, nullptr);
-            for (auto p : {raster, binning, binning_ballot, presenting}) if (p) vkDestroyPipeline(device, p, nullptr);
+            for (auto p : {raster, binning, presenting}) if (p) vkDestroyPipeline(device, p, nullptr);
             if (compute_layout) vkDestroyPipelineLayout(device, compute_layout, nullptr);
             if (present_layout) vkDestroyPipelineLayout(device, present_layout, nullptr);
             if (render_pass) vkDestroyRenderPass(device, render_pass, nullptr);
@@ -705,7 +715,7 @@ void VulkanRenderer::write(Surface surface, int x, int y, int width, int height,
     });
     VkCommandBuffer cmd = d.cmd();
     d.barrier();
-    d.vkCmdCopyBuffer(cmd, staging.buffer->buffer, s.buffer.buffer, std::uint32_t(regions.size()), regions.data());
+    d.vkCmdCopyBuffer(cmd, staging.buffer, s.buffer.buffer, std::uint32_t(regions.size()), regions.data());
 }
 void VulkanRenderer::draw(Surface destination, Surface vram, std::span<const GpuCommand> commands, GpuRect region) {
     if (commands.empty()) return;
@@ -716,60 +726,67 @@ void VulkanRenderer::draw(Surface destination, Surface vram, std::span<const Gpu
     region.x1 = std::min(region.x1, dst.width - 1); region.y1 = std::min(region.y1, dst.height - 1);
     if (region.empty()) return;
     const int width = region.x1 - region.x0 + 1, height = region.y1 - region.y0 + 1;
-    const int bins_x = (width + 31) / 32, bins_y = (height + 31) / 32;
-    // Per-tile list sizes: a 2D difference grid of command bounds, summed.
-    auto& grid = d.grid;
-    grid.assign(std::size_t(bins_x + 1) * (bins_y + 1), 0);
+    const int bins_x = (width + 15) / 16;
+    std::size_t overwriters = 0;
     for (const auto& c : commands) {
-        const int x0 = std::max(c.x0(), region.x0), y0 = std::max(c.y0(), region.y0);
-        const int x1 = std::min(c.x1(), region.x1), y1 = std::min(c.y1(), region.y1);
-        if (x0 > x1 || y0 > y1) continue;
-        const int bx0 = (x0 - region.x0) >> 5, by0 = (y0 - region.y0) >> 5, bx1 = ((x1 - region.x0) >> 5) + 1, by1 = ((y1 - region.y0) >> 5) + 1;
-        grid[std::size_t(by0) * (bins_x + 1) + bx0] += 1;
-        grid[std::size_t(by0) * (bins_x + 1) + bx1] -= 1;
-        grid[std::size_t(by1) * (bins_x + 1) + bx0] -= 1;
-        grid[std::size_t(by1) * (bins_x + 1) + bx1] += 1;
+        const auto flags=c.w[GpuCommand::Flags];
+        if ((flags & 15u) <= GpuCommand::Rectangle && !(flags & (GpuCommand::Textured | GpuCommand::Blend | GpuCommand::CheckMask))) ++overwriters;
     }
-    for (int y = 0; y <= bins_y; ++y) for (int x = 0; x <= bins_x; ++x) {
-        auto& v = grid[std::size_t(y) * (bins_x + 1) + x];
-        if (x) v += grid[std::size_t(y) * (bins_x + 1) + x - 1];
-        if (y) v += grid[std::size_t(y - 1) * (bins_x + 1) + x];
-        if (x && y) v -= grid[std::size_t(y - 1) * (bins_x + 1) + x - 1];
+    const bool opaque_scan=overwriters>1 && overwriters>=commands.size()/8;
+    // Opaque-heavy lists benefit from backward rejection. Textured race batches
+    // must not stall the CPU scattering large lists before it can submit work.
+    // Both paths retain the same stable order and 16x16 coverage.
+    d.tile_lists.build(commands, region, opaque_scan?1048576:32768);
+    const auto& tiles = d.tile_lists;
+    if (!tiles.offsets.back()) return;
+    const bool gpu_bins=tiles.indices.empty();
+    const VkDeviceSize bounds_offset = commands.size_bytes();
+    const VkDeviceSize offsets_offset = bounds_offset + commands.size() * 16;
+    const VkDeviceSize bins_offset = offsets_offset + tiles.offsets.size() * 4;
+    const VkDeviceSize bytes = bins_offset + tiles.indices.size() * 4;
+    auto upload = d.arena(bytes);
+    // Tiny UI/VRAM batches fit in cache: a separate transfer costs more than
+    // reading their upload allocation. Large batches benefit from local VRAM.
+    const bool stage = bytes > 16 * 1024;
+    auto local = stage ? d.arena(bytes, true) : upload;
+    auto generated_bins=gpu_bins?d.arena(VkDeviceSize(tiles.offsets.back())*4,true):local;
+    std::memcpy(upload.data, commands.data(), commands.size_bytes());
+    auto* b = reinterpret_cast<std::int32_t*>(upload.data + bounds_offset);
+    for (const auto& c : commands) {
+        b[0] = c.x0(); b[1] = c.y0(); b[2] = c.x1(); b[3] = c.y1(); b += 4;
     }
-    const std::size_t bin_count = std::size_t(bins_x) * bins_y;
-    auto offsets = d.arena((bin_count + 1) * 4);
-    auto* out = reinterpret_cast<std::uint32_t*>(offsets.data);
-    std::uint64_t total = 0;
-    for (int y = 0; y < bins_y; ++y) for (int x = 0; x < bins_x; ++x) {
-        out[std::size_t(y) * bins_x + x] = std::uint32_t(total);
-        total += grid[std::size_t(y) * (bins_x + 1) + x];
-    }
-    out[bin_count] = std::uint32_t(total);
-    if (total == 0) return;
-    if (total > 0x3fffffffull) throw std::runtime_error("Vulkan: draw batch too large");
-    if (d.bins.size < total * 4) { d.retire(d.bins); d.bins = d.create_buffer(std::max<VkDeviceSize>(total * 4 * 2, 1 << 20), Memory::Device); }
-    // Bounds of every command packed together (16 bytes each): the binning
-    // and the raster tile loop only test these, so they read far less memory.
-    auto bounds = d.arena(commands.size() * 16);
-    {
-        auto* b = reinterpret_cast<std::int32_t*>(bounds.data);
-        for (const auto& c : commands) { b[0] = c.x0(); b[1] = c.y0(); b[2] = c.x1(); b[3] = c.y1(); b += 4; }
-    }
-    auto list = d.arena(commands.size_bytes());
-    std::memcpy(list.data, commands.data(), commands.size_bytes());
+    std::memcpy(upload.data + offsets_offset, tiles.offsets.data(), tiles.offsets.size() * 4);
+    if(!gpu_bins)std::memcpy(upload.data + bins_offset, tiles.indices.data(), tiles.indices.size() * 4);
     VkCommandBuffer cmd = d.cmd();
     d.barrier();
     auto& timing = d.slots[d.current];
     const bool timed = timing.timed && timing.draws < 20;
     if (timed) d.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timing.queries, 3 + 3 * timing.draws);
-    BinPush bin{bounds.address, d.bins.address, offsets.address, std::uint32_t(commands.size()), region.x0, region.y0, width, height, bins_x, 0, 0};
-    d.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.binning_ballot ? d.binning_ballot : d.binning);
-    d.vkCmdPushConstants(cmd, d.compute_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bin), &bin);
-    d.vkCmdDispatch(cmd, std::uint32_t(bins_x), std::uint32_t(bins_y), 1);
-    if (timed) d.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timing.queries, 4 + 3 * timing.draws);
-    d.barrier();
-    RasterPush push{list.address, d.bins.address, offsets.address, dst.buffer.address, tex.buffer.address, bounds.address,
-                    dst.width, dst.height, region.x0, region.y0, width, height, bins_x, 0};
+    if (stage) {
+        VkBufferCopy copy{upload.offset, local.offset, bytes};
+        d.vkCmdCopyBuffer(cmd, upload.buffer, local.buffer, 1, &copy);
+        // Only the transfer producer and compute consumer need this dependency.
+        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        d.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               0, 1, &ready, 0, nullptr, 0, nullptr);
+    }
+    if(gpu_bins){
+        BinPush bin{local.address+bounds_offset,generated_bins.address,local.address+offsets_offset,
+                    std::uint32_t(commands.size()),region.x0,region.y0,width,height,bins_x,0,0};
+        d.vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,d.binning);
+        d.vkCmdPushConstants(cmd,d.compute_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(bin),&bin);
+        d.vkCmdDispatch(cmd,std::uint32_t(bins_x),std::uint32_t((height+15)/16),1);
+        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+        d.vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);
+    }
+    if (timed) d.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, timing.queries, 4 + 3 * timing.draws);
+    RasterPush push{local.address, gpu_bins?generated_bins.address:local.address + bins_offset, local.address + offsets_offset,
+                    dst.buffer.address, tex.buffer.address, local.address + bounds_offset,
+                    dst.width, dst.height, region.x0, region.y0, width, height, bins_x,
+                    int(!gpu_bins && opaque_scan)};
     d.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.raster);
     d.vkCmdPushConstants(cmd, d.compute_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     d.vkCmdDispatch(cmd, std::uint32_t((width + 15) / 16), std::uint32_t((height + 15) / 16), 1);

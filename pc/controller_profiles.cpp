@@ -4,7 +4,6 @@
 extern "C" {
 void native_init_controller_profile(void*);
 int pad_bind_digital_action(int,int,unsigned char*);
-int pad_bind_analog_action(int,int,void*);
 int pad_cycle_analog_axis(int,int,void*);
 int pad_toggle_negcon_steer(int,int,unsigned char*);
 int pad_bind_negcon_action(int,int,unsigned char*);
@@ -22,13 +21,47 @@ void ControllerProfiles::commit(std::span<std::uint8_t> state)const{
     for(unsigned i=0;i<2;++i)std::copy(profiles_[i].begin(),profiles_[i].end(),state.begin()+state_offset+i*profile_size);
 }
 std::span<const std::uint8_t,41> ControllerProfiles::profile(unsigned player)const{return profiles_.at(player);}
+bool ControllerProfiles::bind_pedal_axis(unsigned player,unsigned row,unsigned axis,bool positive){
+    if((row!=3 && row!=4) || axis>=4)return false;
+    auto& p=profiles_.at(player);auto& binding=p[26+row];
+    const unsigned shift=row==3?4:0;
+    if(binding<16)p[40]=(p[40]&~(15<<shift))|(binding<<shift);
+    binding=16+axis;
+    auto* range=p.data()+35+(row-3)*2;
+    range[0]=positive?144:0;range[1]=positive?255:111;
+    return true;
+}
 bool ControllerProfiles::edit(unsigned player,bool analog,unsigned row,int key){
     auto& p=profiles_.at(player);auto* bindings=p.data()+(analog?26:1);
     if(row==1 && (key==13 || key==14)){ControllerProfiles defaults;std::copy_n(defaults.profiles_[player].data()+(analog?26:1),analog?15:9,bindings);return true;}
-    if(analog && bindings[3]>=16 && (p[39]<1 || p[39]>8))throw std::invalid_argument("Invalid saved analog stick preset");
-    if(analog && (key==-1 || key==-2))return pad_cycle_analog_axis(row,key,bindings)!=0;
+    if(analog && (key==-1 || key==-2)){
+        if(row!=3 && row!=4)return pad_cycle_analog_axis(row,key,bindings)!=0;
+        // Each pedal stores its own axis and half-axis calibration. Keep the
+        // original profile layout, including the two saved digital buttons.
+        auto* range=p.data()+35+(row-3)*2;
+        auto shift=row==3?4:0;
+        int choice=0;
+        if(bindings[row]>=16 && bindings[row]<=19)
+            choice=1+(bindings[row]-16)*2+(range[1]>=128);
+        else p[40]=(p[40]&~(15<<shift))|(bindings[row]<<shift);
+        choice=(choice+(key==-1?8:1))%9;
+        if(!choice)bindings[row]=(p[40]>>shift)&15;
+        else bind_pedal_axis(player,row,(choice-1)/2,(choice-1)%2);
+        return true;
+    }
     if(key<4 || key>15)return false;
-    return (analog?pad_bind_analog_action(row,key,bindings):pad_bind_digital_action(row,key,bindings))!=0;
+    if(!analog)return pad_bind_digital_action(row,key,bindings)!=0;
+    if(row<3 || row>10)return false;
+    constexpr unsigned slots[]={3,4,5,8,6,7,0,1};
+    auto slot=slots[row-3];auto old=bindings[slot];
+    if(old>=16)old=(p[40]>>(slot==3?4:0))&15;
+    for(auto other:slots)if(other!=slot && bindings[other]==key)bindings[other]=old;
+    bindings[slot]=static_cast<unsigned char>(key);
+    for(unsigned pedal=3;pedal<=4;++pedal)if(bindings[pedal]<16){
+        auto shift=pedal==3?4:0;
+        p[40]=(p[40]&~(15<<shift))|(bindings[pedal]<<shift);
+    }
+    return true;
 }
 PlayerPad ControllerProfiles::map(unsigned player,const PadState& input)const{
     if(input.negcon_axes)return map_negcon(player,input.buttons,*input.negcon_axes);
