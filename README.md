@@ -1,6 +1,6 @@
 # Turismo PC
 
-![Gran Turismo 32:9](gt1widescreen.png)
+![Gran Turismo 32:9](https://github.com/BirdSentinel/TurismoPC/blob/main/gt1widescreen.PNG)
 
 A native Windows port of Gran Turismo (1997, PlayStation), built from [the decompiled](https://github.com/virtualonno/turismo)
 C/MIPS source tree. There is no emulator! The original game logic is compiled as
@@ -23,7 +23,7 @@ your own copy of the North American release (Gran Turismo, `SCUS-94194`).
 - Horizontal/Vertical Split Screen mode
 - Every new added option/improvement can the turned on/off from the options for the true 240p 30fps PS1 experience
 
-### Download the latest version from the [Releases page](https://github.com/BirdSentinel/turismo-pc/releases)!
+### Download the latest version from the [Releases page](https://github.com/BirdSentinel/TurismoPC/releases)!
 
 ## Layout
 
