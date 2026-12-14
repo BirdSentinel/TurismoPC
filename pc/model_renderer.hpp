@@ -1,5 +1,6 @@
 #pragma once
 #include "car_assets.hpp"
+#include "scene_gpu.hpp"
 #include "fixed_math.hpp"
 #include "sky_projection.hpp"
 namespace turismo {
@@ -56,6 +57,8 @@ struct ModelDrawStats {
 // Use one queue for geometry sharing an ordering table (e.g. all road blocks).
 class ModelDrawQueue {
 public:
+    void defer_scene(bool enabled) { defer_ = enabled; }
+    bool deferred_scene() const { return defer_; }
     ModelDrawStats append(const CarModelLod&,const ModelView&);
     // Already projected original course-light shape. One ordered job keeps
     // its six quads and six triangles together at the light's depth.
@@ -71,6 +74,15 @@ private:
     // either nothing or three vertices per primitive. Flat pools avoid one
     // heap allocation per primitive.
     struct Job {double depth;std::uint32_t word_begin,word_count,size_begin,size_count,precise_begin,precise_count;};
+    struct PendingModel {
+        ModelView view;
+        CarModelLod mesh;
+        std::size_t before, point, face;
+    };
+    bool defer_ = false;
+    std::vector<PendingModel> models_;
+    bool resolve_scene(SceneCompute*);
+    ModelDrawStats append_prepared(const CarModelLod&, const ModelView&, const SceneVertex*, const SceneResult*);
     std::vector<Job> jobs_;
     std::vector<std::uint32_t> words_;
     std::vector<unsigned> sizes_;

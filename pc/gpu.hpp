@@ -157,7 +157,10 @@ private:
     // graphics card; dry workers only track the drawing state.
     struct WorkerTag {};
     explicit PrimitiveRenderer(WorkerTag) {}
-    bool worker_{}, dry_{};
+    bool worker_{}, dry_{}, gpu_worker_{}, setup_worker_{};
+    void queue_target(const TargetCommand& command);
+    void merge_target(PrimitiveRenderer& worker);
+    GpuRect target_region_;
     void copy_target_setup(const PrimitiveRenderer& source);
     TargetCommand target_state() const;
     // GPU execution state (on_gpu()): VRAM draws queued as shader commands,

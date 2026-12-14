@@ -1,4 +1,4 @@
-﻿#include "model_renderer.hpp"
+#include "model_renderer.hpp"
 #include "sky_projection.hpp"
 #include "polygon_clip.hpp"
 #include "model_backface.hpp"
@@ -6,6 +6,7 @@
 #include "frame_profile.hpp"
 #include <algorithm>
 #include <optional>
+#include <execution>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -59,6 +60,127 @@ double model_ordering_depth(double depth,const ModelView& view,double primitive_
     return depth+view.ordering_bias+primitive_bias;
 }
 ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& view) {
+    // Only the main race view opts in. Own the input because wheel meshes
+    // and environment mapped bodies can be temporary objects.
+    if(defer_ && !model.primitives.empty() &&
+       (view.road_projection || view.scene_projection || view.body_projection || view.wheel_projection)) {
+        models_.push_back({view,model,jobs_.size(),0,0});
+        return {};
+    }
+    return append_prepared(model,view,nullptr,nullptr);
+}
+
+bool ModelDrawQueue::resolve_scene(SceneCompute* backend) {
+    if(models_.empty()) return false;
+    thread_local SceneBatch batch;
+    batch.matrices.clear(); batch.points.clear(); batch.faces.clear();
+    batch.keys.clear();
+    std::size_t next_job=0;
+    auto add_jobs=[&](std::size_t end){
+        while(next_job<end) {
+            double key=jobs_[next_job++].depth;
+            if(!(key>=0 && key<4294967295.0) || unsigned(key)!=key)backend=nullptr;
+            batch.keys.push_back(backend?unsigned(key):0u);
+        }
+    };
+    for(auto& pending:models_) {
+        add_jobs(pending.before);
+        auto& view=pending.view;
+        const auto& model=pending.mesh;
+        pending.point=batch.points.size();
+        pending.face=batch.faces.size();
+        const unsigned mesh=unsigned(batch.matrices.size());
+        SceneMatrix m{};
+        for(int i=0;i<9;++i) {
+            m.rotation[i]=view.rotation[i];
+            m.affine[i]=(view.has_precise?view.precise_rotation[i]:view.rotation[i]/4096.0)*view.vertex_scale[i%3];
+        }
+        for(int i=0;i<3;++i) {
+            m.translation[i]=view.translation[i];
+            m.affine[9+i]=view.has_precise?view.precise_translation[i]:view.translation[i];
+            m.camera[i]=view.backface_camera_origin[i];
+        }
+        for(int i=0;i<12;++i) m.planes[i]=view.clip_planes[i/3][i%3];
+        m.near_z=view.near_z; m.focal=view.focal; m.cx=view.center_x; m.cy=view.center_y;
+        m.min_x=view.screen.min_x; m.min_y=view.screen.min_y; m.max_x=view.screen.max_x; m.max_y=view.screen.max_y;
+        m.backface=int(view.backface_mode); m.flip=view.flip_cull;
+        m.pad[0]=view.subdivision_width; m.pad[1]=view.subdivision_height;
+        m.clip=view.road_clipped || std::any_of(view.clip_planes.begin(),view.clip_planes.end(),
+            [](auto p){return p!=ShortVector{};});
+        if(view.vertex_scale!=std::array<double,3>{1,1,1})backend=nullptr;
+        if(view.ordering_bucket_size!=32 || view.ordering_bias<0 || view.ordering_bias>1000000 ||
+           view.ordering_bias!=std::floor(view.ordering_bias))backend=nullptr;
+        m.scale=view.ordering_depth_scale; m.limit=view.ordering_bucket_limit;
+        m.bias=backend?unsigned(view.ordering_bias):0;
+        batch.matrices.push_back(m);
+        for(auto& v:model.vertices) batch.points.push_back({v.x,v.y,v.z,mesh});
+        for(auto& p:model.primitives) {
+            if(p.group>7 || p.vertex_count!=(p.group&1?4u:3u)) throw std::runtime_error("Invalid scene primitive");
+            SceneFace f{};
+            f.count=p.vertex_count; f.mesh=mesh; f.flags=p.words[0]>>31;
+            if(p.ordering_bias<0 || p.ordering_bias>1000000 || p.ordering_bias!=std::floor(p.ordering_bias))backend=nullptr;
+            f.flags|=(p.words[1]>>31)*4 | (p.average_depth?8u:0u) |
+                (p.average_depth && (view.road_projection || view.scene_projection)?16u:0u) |
+                (backend?unsigned(p.ordering_bias)<<8:0);
+            f.pad=unsigned(batch.keys.size());
+            batch.keys.push_back(0);
+            // Direct and recursively split primitives use their own clipper.
+            const bool direct=view.clipped_texture_subdivision!=ClippedTextureSubdivision::None && !p.direct_environment &&
+                (view.clipped_texture_subdivision!=ClippedTextureSubdivision::Road || p.texture_area_threshold>=0) &&
+                (p.group==4 || p.group==5);
+            if(p.average_depth || view.wheel_projection) f.flags|=2;
+            else if(direct) f.flags|=32u|(view.clipped_texture_subdivision==ClippedTextureSubdivision::Scene?64u:0u);
+            for(unsigned i=0;i<f.count;++i) {
+                if(p.vertices[i]>=model.vertices.size()) throw std::runtime_error("Invalid scene vertex");
+                f.vertex[i]=unsigned(pending.point+p.vertices[i]);
+            }
+            batch.faces.push_back(f);
+        }
+    }
+    add_jobs(jobs_.size());
+    if(batch.keys.size()>128*65535)backend=nullptr;
+    if(backend) backend->transform_scene(batch);
+    // Resolve in parallel, then interleave the packet streams with light
+    // flares and other already queued jobs at their original positions.
+    thread_local std::vector<ModelDrawQueue> resolved;
+    if(resolved.size()<models_.size()) resolved.resize(models_.size());
+    auto& outputs=resolved;
+    auto& data=batch;
+    auto prepare=[&](const PendingModel& p) {
+        auto& output=outputs[&p-models_.data()];
+        output.clear();
+        output.append_prepared(p.mesh,p.view,backend?data.vertices.data()+p.point:nullptr,
+                               backend?data.results.data()+p.face:nullptr);
+    };
+    if(PrimitiveRenderer::parallel_draw()) std::for_each(std::execution::par,models_.begin(),models_.end(),prepare);
+    else std::for_each(models_.begin(),models_.end(),prepare);
+    thread_local std::vector<Job> original;
+    original.swap(jobs_); jobs_.clear();
+    std::size_t done=0, total=original.size();
+    for(std::size_t i=0;i<models_.size();++i)total+=outputs[i].jobs_.size();
+    jobs_.reserve(total);
+    for(std::size_t i=0;i<models_.size();++i) {
+        const auto end=models_[i].before;
+        jobs_.insert(jobs_.end(),original.begin()+done,original.begin()+end);
+        done=end;
+        append_queue(std::move(outputs[i]));
+    }
+    jobs_.insert(jobs_.end(),original.begin()+done,original.end());
+    if(backend){
+        thread_local std::vector<Job> ordered;
+        ordered.clear(); ordered.reserve(jobs_.size());
+        for(auto index:batch.order) {
+            const auto& job=jobs_.at(index);
+            if(job.word_count)ordered.push_back(job);
+        }
+        jobs_.swap(ordered);
+    }
+    models_.clear();
+    return backend!=nullptr;
+}
+
+ModelDrawStats ModelDrawQueue::append_prepared(const CarModelLod& model,const ModelView& view,
+                                               const SceneVertex* points,const SceneResult* faces) {
     if(view.near_z<=0 || view.focal<=0 || view.texture_page>31 || view.clut>65535)
         throw std::invalid_argument("Invalid model view");
     for(auto scale:view.vertex_scale)if(!std::isfinite(scale))throw std::invalid_argument("Invalid model scale");
@@ -95,12 +217,12 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
         }
         return {double(point[0]),double(point[1]),double(point[2])};
     };
-    for(auto& p:model.vertices)transformed.push_back(transform(p));
+    if(!points) for(auto& p:model.vertices)transformed.push_back(transform(p));
     // Precise geometry: the same affine transform without the Q12 floor and
     // (when the builder supplied it) without the normalization shifts.
     const bool precise=geometry_mode()==GeometryMode::Fixed;
     auto& precise_transformed=precise_scratch;precise_transformed.clear();
-    if(precise){
+    if(precise && !points){
         precise_transformed.reserve(model.vertices.size());
         for(auto& p:model.vertices){
             const double local[]={double(p.x)*view.vertex_scale[0],double(p.y)*view.vertex_scale[1],double(p.z)*view.vertex_scale[2]};
@@ -128,6 +250,9 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
         ++stats.primitives;
         bool textured=(primitive.group&4)!=0,gouraud=(primitive.group&2)!=0,quad=(primitive.group&1)!=0;
         if(primitive.words[0]&0x10000000) ++stats.environment_surfaces;
+        auto face=faces?faces+(&primitive-model.primitives.data()):nullptr;
+        if(face)jobs_.emplace_back();
+        if(face && face->culled==1){++stats.culled;continue;}
         // The original loads triangle vertices 2,1,0, then reverses the GTE
         // screen FIFO when emitting: the final packet order is 0,1,2.
         const unsigned tri_order[]={0,1,2},quad_order[]={0,1,3,2};
@@ -144,14 +269,24 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
         double depth=(primitive.words[1]>>31)?-1e30:1e30;
         for(unsigned i=0;i<primitive.vertex_count;++i) {
             auto index=primitive.vertices[order[i]];
-            if(index>=transformed.size()) throw std::runtime_error("Native model vertex index");
-            const auto& p=transformed[index];
+            if(index>=model.vertices.size()) throw std::runtime_error("Native model vertex index");
+            const auto p=points?std::array<double,3>{double(points[index].x),double(points[index].y),double(points[index].z)}:transformed[index];
             vertices[i]={double(p[0]),double(p[1]),double(p[2]),double(texcoords[i]&255),double(texcoords[i]>>8),
                 double(colors[i]&255),double((colors[i]>>8)&255),double((colors[i]>>16)&255)};
-            if(precise){const auto& q=precise_transformed[index];
+            if(precise){const auto* q=points?points[index].precise:precise_transformed[index].data();
                 vertices[i].px=q[0];vertices[i].py=q[1];vertices[i].pz=q[2];vertices[i].pu=vertices[i].u;vertices[i].pv=vertices[i].v;}
             depth=(primitive.words[1]>>31)?std::max(depth,double(p[2])):std::min(depth,double(p[2]));
         }
+        auto projection=[&](unsigned i){
+            if(!points){
+                const auto& v=vertices[i];
+                return project_sky_vertex(int(v.x),-int(v.y),int(v.z),view.focal,view.center_x,view.center_y,view.screen);
+            }
+            const unsigned packed=points[primitive.vertices[order[i]]].xy;
+            // Restore the sign of the 15-bit Y value. Bit 31 carries FLAG.
+            return SkyProjection{(packed&0x7fffffffu)|((packed&0x40000000u)<<1),bool(packed>>31)};
+        };
+        auto projected=[&](unsigned i){return points?projection(i).xy:project(vertices[i],view);};
         const bool billboard=primitive.average_depth && (view.road_projection || view.scene_projection);
         bool billboard_clip=false;
         if(billboard){
@@ -212,7 +347,8 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
             // for vertices crossing the near plane, before UV selection.
             unsigned xy[4]{};
             for(unsigned i=0;i<primitive.vertex_count;++i){auto v=vertices[i];
-                v.z=std::max(v.z,double(view.focal)/2);xy[i]=project(v,view);
+                if(points && v.z>=double(view.focal)/2) xy[i]=projected(i);
+                else {v.z=std::max(v.z,double(view.focal)/2);xy[i]=project(v,view);}
             }
             auto magnitude=quad?std::abs(area(xy[1],xy[3],xy[0]))+std::abs(area(xy[3],xy[0],xy[2])):
                 std::abs(area(xy[2],xy[1],xy[0]));
@@ -235,34 +371,36 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
             }
         }
         depth=model_ordering_depth(depth*view.ordering_depth_scale,view,primitive.ordering_bias);
-        bool original_fallback=view.backface_mode!=ModelBackface::None && std::any_of(vertices.begin(),vertices.begin()+primitive.vertex_count,
-            [&](const auto& v){return project_sky_vertex(int(v.x),-int(v.y),int(v.z),view.focal,view.center_x,view.center_y,view.screen).error;});
-        if((primitive.words[0]&0x80000000u) && original_fallback){
-            auto local=[&](unsigned i){const auto& p=model.vertices[primitive.vertices[i]];return ShortVector{p.x,p.y,p.z};};
-            int facing=model_backface_value(local(0),local(1),local(2),view.backface_camera_origin);
-            // Body complements, road negates, scene/shadow leave it intact.
-            // In particular, a zero result differs between body and road.
-            if(view.backface_mode==ModelBackface::Body && view.flip_cull)facing=~facing;
-            if(view.backface_mode==ModelBackface::Road && view.flip_cull)facing=-facing;
-            if(facing<0){++stats.culled;continue;}
-        }
-        if(!original_fallback && (primitive.words[0]&0x80000000u) && std::any_of(vertices.begin(),vertices.begin()+primitive.vertex_count,
-                [&](auto& v){return v.z<view.near_z;})) {
-            // The original clipped road/scene paths use a scalar triple
-            // product when projection cannot provide a reliable NCLIP sign.
-            // Use source vertices 0/1/2 (quad packet order swaps 2 and 3).
-            const auto& a=vertices[0];const auto& b=vertices[1];const auto& c=vertices[quad?3:2];
-            double facing=a.x*(b.y*c.z-b.z*c.y)+a.y*(b.z*c.x-b.x*c.z)+a.z*(b.x*c.y-b.y*c.x);
-            if(view.flip_cull)facing=-facing;
-            if(facing<0){++stats.culled;continue;}
-        }
-        if(!original_fallback && (primitive.words[0]&0x80000000u) && std::all_of(vertices.begin(),vertices.begin()+primitive.vertex_count,
-                [&](auto& v){return v.z>=view.near_z;})) {
-            unsigned xy[4]{};for(unsigned i=0;i<primitive.vertex_count;++i)xy[i]=project(vertices[i],view);
-            auto first=quad?-area(xy[1],xy[3],xy[0]):area(xy[2],xy[1],xy[0]);
-            auto second=quad?area(xy[3],xy[0],xy[2]):first;
-            if(view.flip_cull){first=-first;second=-second;}
-            if(first<0 && second<0){++stats.culled;continue;}
+        if(!face || face->culled==2) {
+            bool original_fallback=view.backface_mode!=ModelBackface::None && std::any_of(vertices.begin(),vertices.begin()+primitive.vertex_count,
+                [&](const auto& v){return project_sky_vertex(int(v.x),-int(v.y),int(v.z),view.focal,view.center_x,view.center_y,view.screen).error;});
+            if((primitive.words[0]&0x80000000u) && original_fallback){
+                auto local=[&](unsigned i){const auto& p=model.vertices[primitive.vertices[i]];return ShortVector{p.x,p.y,p.z};};
+                int facing=model_backface_value(local(0),local(1),local(2),view.backface_camera_origin);
+                // Body complements, road negates, scene/shadow leave it intact.
+                // In particular, a zero result differs between body and road.
+                if(view.backface_mode==ModelBackface::Body && view.flip_cull)facing=~facing;
+                if(view.backface_mode==ModelBackface::Road && view.flip_cull)facing=-facing;
+                if(facing<0){++stats.culled;continue;}
+            }
+            if(!original_fallback && (primitive.words[0]&0x80000000u) && std::any_of(vertices.begin(),vertices.begin()+primitive.vertex_count,
+                    [&](auto& v){return v.z<view.near_z;})) {
+                // The original clipped road/scene paths use a scalar triple
+                // product when projection cannot provide a reliable NCLIP sign.
+                // Use source vertices 0/1/2 (quad packet order swaps 2 and 3).
+                const auto& a=vertices[0];const auto& b=vertices[1];const auto& c=vertices[quad?3:2];
+                double facing=a.x*(b.y*c.z-b.z*c.y)+a.y*(b.z*c.x-b.x*c.z)+a.z*(b.x*c.y-b.y*c.x);
+                if(view.flip_cull)facing=-facing;
+                if(facing<0){++stats.culled;continue;}
+            }
+            if(!original_fallback && (primitive.words[0]&0x80000000u) && std::all_of(vertices.begin(),vertices.begin()+primitive.vertex_count,
+                    [&](auto& v){return v.z>=view.near_z;})) {
+                unsigned xy[4]{};for(unsigned i=0;i<primitive.vertex_count;++i)xy[i]=project(vertices[i],view);
+                auto first=quad?-area(xy[1],xy[3],xy[0]):area(xy[2],xy[1],xy[0]);
+                auto second=quad?area(xy[3],xy[0],xy[2]):first;
+                if(view.flip_cull){first=-first;second=-second;}
+                if(first<0 && second<0){++stats.culled;continue;}
+            }
         }
         // Keep the polygon perimeter through clipping. Splitting a quad first
         // creates intersections on an artificial diagonal and changes its UVs.
@@ -273,14 +411,18 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
             !primitive.average_depth && (primitive.group==4 || primitive.group==5);
         const bool subdivide_surface=!primitive.direct_environment && !primitive.average_depth &&
             (view.model_subdivision || view.scene_subdivision || (view.road_subdivision && primitive.texture_area_threshold>=0));
-        if(direct_clipped_texture){
+        if(direct_clipped_texture && face && face->culled==0xffffffffu) {
+            pieces.push_back({vertices[0],vertices[1],vertices[2]});
+            if(quad)pieces.push_back({vertices[1],vertices[2],vertices[3]});
+        }else if(direct_clipped_texture){
             // The clipped model/scene/road FT3/FT4 loops do not call clip_poly_*.
             // They split in model coordinates, reject shared screen outcodes,
             // and keep splitting projection errors until depth five. A child
             // that still fails projection there emits no packet.
             struct Point {ModelVector local;Vertex vertex;unsigned xy,flags;};
-            auto make_point=[&](ModelVector local,Vertex vertex,bool root=false){
-                auto p=project_sky_vertex(int(vertex.x),-int(vertex.y),int(vertex.z),view.focal,view.center_x,view.center_y,view.screen);
+            auto make_point=[&](ModelVector local,Vertex vertex,int index=-1){
+                const bool root=index>=0;
+                auto p=root?projection(unsigned(index)):project_sky_vertex(int(vertex.x),-int(vertex.y),int(vertex.z),view.focal,view.center_x,view.center_y,view.screen);
                 int x=static_cast<std::int16_t>(p.xy),y=static_cast<std::int16_t>(p.xy>>16);
                 int z=int(std::clamp(vertex.z,root?-32768.0:0.0,root?32767.0:65535.0));
                 unsigned flags=(z<view.near_z?1u:0u)|(x<0?2u:0u)|(x>view.subdivision_width?4u:0u)|
@@ -304,7 +446,7 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
             int xmin=1023,xmax=-1024,ymin=1023,ymax=-1024;
             for(unsigned i=0;i<primitive.vertex_count;++i){
                 unsigned index=quad?quad_order[i]:i;
-                root[i]=make_point(model.vertices[primitive.vertices[i]],vertices[index],true);
+                root[i]=make_point(model.vertices[primitive.vertices[i]],vertices[index],int(index));
                 mask&=root[i].flags;errors|=root[i].flags;
                 int z=int(std::clamp(root[i].vertex.z,-32768.0,32767.0));zmin=std::min(zmin,z);zmax=std::max(zmax,z);
                 int x=static_cast<std::int16_t>(root[i].xy),y=static_cast<std::int16_t>(root[i].xy>>16);
@@ -359,7 +501,7 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
             }
         }else if(subdivide_surface && primitive.group==4 &&
             std::all_of(vertices.begin(),vertices.begin()+3,[&](auto& v){return v.z>=view.near_z;}) &&
-            std::abs(area(project(vertices[0],view),project(vertices[1],view),project(vertices[2],view)))>=800){
+            std::abs(area(projected(0),projected(1),projected(2)))>=800){
             struct Point {ModelVector local;Vertex vertex;};
             auto midpoint=[&](const Point& a,const Point& b){
                 ModelVector local{std::int16_t((int(a.local.x)+b.local.x)>>1),std::int16_t((int(a.local.y)+b.local.y)>>1),std::int16_t((int(a.local.z)+b.local.z)>>1),0};
@@ -383,8 +525,8 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
             subdivide(subdivide,root,0);
         }else if(subdivide_surface && primitive.group==5 &&
             std::all_of(vertices.begin(),vertices.end(),[&](auto& v){return v.z>=view.near_z;}) &&
-            std::abs(area(project(vertices[1],view),project(vertices[3],view),project(vertices[0],view)))+
-            std::abs(area(project(vertices[3],view),project(vertices[0],view),project(vertices[2],view)))>=1568){
+            std::abs(area(projected(1),projected(3),projected(0)))+
+            std::abs(area(projected(3),projected(0),projected(2)))>=1568){
             struct Point {ModelVector local;Vertex vertex;};
             auto average=[&](std::span<const Point> points){
                 int x=0,y=0,z=0;double u=0,v=0;for(auto& p:points){x+=p.local.x;y+=p.local.y;z+=p.local.z;u+=p.vertex.u;v+=p.vertex.v;}
@@ -442,12 +584,12 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
                 // separate recursive FT3/FT4 path above keeps byte UVs.
                 if(textured){v.u=int(v.u)*128+64;v.v=int(v.v)*128+64;}
             }
-            auto intersection_integer=[&](const Vertex& a,const Vertex& b,double da,double db,int near_override)->Vertex{
+            auto intersection_integer=[&](const Vertex& a,const Vertex& b,double da,double db,int near_override,int gpu_weight=-1)->Vertex{
                 if(!fixed_clip)return lerp(a,b,da/(da-db));
                 const auto& inside=da>=0?a:b;const auto& outside=da>=0?b:a;
                 int di=static_cast<std::int16_t>(int(da>=0?da:db));
                 int dout=static_cast<std::int16_t>(int(da>=0?db:da));
-                int weight=polygon_clip_weight(di,dout);
+                int weight=gpu_weight>=0?gpu_weight:polygon_clip_weight(di,dout);
                 auto result=lerp(a,b,da/(da-db));
                 result.x=polygon_clip_mix(int(inside.x),int(outside.x),weight);
                 // The original clipping matrices operate in downward Y.
@@ -473,50 +615,80 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
                 }
                 return result;
             };
-            bool crosses=false;
-            for(unsigned k=0;k<piece_vertices;++k) {
-                const auto& a=input[k];const auto& b=input[(k+1)%piece_vertices];
-                bool inside=direct_clipped_texture || (billboard && !billboard_clip) || (view.sky_projection && !sky_clip) || view.wheel_projection || a.z>=view.near_z,next=direct_clipped_texture || (billboard && !billboard_clip) || (view.sky_projection && !sky_clip) || view.wheel_projection || b.z>=view.near_z;
-                if(inside) clipped.push_back(a);else crosses=true;
-                // clip_poly_* skips a crossing when its inside endpoint is
-                // already on the plane; emitting it again creates zero-area
-                // packets and changes the front/back triangulation.
-                if(inside!=next && (inside?a.z:b.z)>view.near_z){
-                    auto crossing=intersection(a,b,a.z-view.near_z,b.z-view.near_z,a.pz-view.near_z,b.pz-view.near_z,view.near_z);
-                    crossing.z=view.near_z; // original near-plane SH override
-                    if(precise)crossing.pz=std::max(crossing.pz,double(view.near_z));
-                    clipped.push_back(crossing);
+            if(face && face->culled==3 && fixed_clip && pieces.size()==1 && !direct_clipped_texture) {
+                clipped.assign(input.begin(),input.begin()+piece_vertices);
+            } else if(face && (face->clip_mask>>31) && fixed_clip && pieces.size()==1 && !direct_clipped_texture) {
+                // Topology, intersection weights and the order of the cuts
+                // come from the GPU. Apply them to the fogged attributes.
+                if(face->clip_mask&1) ++stats.near_clipped;
+                std::array<Vertex,16> pool;
+                std::copy_n(input.begin(),piece_vertices,pool.begin());
+                if(face->count>10 || face->cuts>12) throw std::runtime_error("Invalid GPU clip result");
+                for(unsigned j=0;j<face->cuts;++j) {
+                    const unsigned edge=face->edges[j], plane=(edge>>24)&127;
+                    const auto& a=pool[edge&15]; const auto& b=pool[(edge>>4)&15];
+                    const int nearZ=plane?0:view.near_z;
+                    auto v=intersection_integer(a,b,1,-1,nearZ,(edge>>8)&65535);
+                    if(precise) {
+                        auto distance=[&](const Vertex& q) {
+                            if(!plane)return q.pz-view.near_z;
+                            auto& n=view.clip_planes[plane-1];
+                            return n[0]*q.px+n[1]*q.py+n[2]*q.pz;
+                        };
+                        const double da=distance(a),db=distance(b);
+                        if(edge>>31)lerp_precise(v,b,a,db==da?0.5:std::clamp(db/(db-da),0.0,1.0));
+                        else lerp_precise(v,a,b,da==db?0.5:std::clamp(da/(da-db),0.0,1.0));
+                        if(!plane)v.pz=std::max(v.pz,double(view.near_z));
+                    }
+                    pool[4+j]=v;
                 }
-            }
-            if(crosses) ++stats.near_clipped;
-            // clip_poly_* applies the near plane followed by the four camera
-            // side planes, carrying position, UV and color through each cut.
-            // Billboard quads use the original direct packet path instead.
-            if(!direct_clipped_texture && (!primitive.average_depth || billboard_clip) && (!view.sky_projection || sky_clip) && !view.wheel_projection)for(const auto& plane:view.clip_planes){
-                if(plane==ShortVector{} || clipped.size()<3)continue;
-                auto distance=[&](const Vertex& v){
-                    double dot=plane[0]*v.x+plane[1]*v.y+plane[2]*v.z;
-                    return fixed_clip?double(std::clamp<std::int64_t>(std::int64_t(dot)>>12,-32768,32767)):dot;
-                };
-                // clip_poly_* snapshots the original outcode union (offset
-                // 186) before clipping. New intersections do not add planes
-                // to that mask, even if integer rounding crosses a boundary.
-                if(fixed_clip && std::none_of(input.begin(),input.begin()+piece_vertices,
-                        [&](const auto& v){return distance(v)<0;}))continue;
-                bool any_inside=false,any_outside=false;
-                for(const auto& v:clipped){if(distance(v)>=0)any_inside=true;else any_outside=true;}
-                if(!any_outside)continue;
-                if(!any_inside){clipped.clear();break;}
-                output.clear();
-                for(unsigned i=0;i<clipped.size();++i){const auto& a=clipped[i];const auto& b=clipped[(i+1)%clipped.size()];
-                    double da=distance(a),db=distance(b);bool inside=da>=0,next=db>=0;
-                    if(inside)output.push_back(a);
-                    if(inside!=next && (inside?da:db)>0){
-                        auto precise_distance=[&](const Vertex& v){return plane[0]*v.px+plane[1]*v.py+plane[2]*v.pz;};
-                        output.push_back(intersection(a,b,da,db,precise_distance(a),precise_distance(b)));
+                for(unsigned j=0;j<face->count;++j) clipped.push_back(pool[face->corners[j]]);
+            } else {
+                bool crosses=false;
+                for(unsigned k=0;k<piece_vertices;++k) {
+                    const auto& a=input[k];const auto& b=input[(k+1)%piece_vertices];
+                    bool inside=direct_clipped_texture || (billboard && !billboard_clip) || (view.sky_projection && !sky_clip) || view.wheel_projection || a.z>=view.near_z,next=direct_clipped_texture || (billboard && !billboard_clip) || (view.sky_projection && !sky_clip) || view.wheel_projection || b.z>=view.near_z;
+                    if(inside) clipped.push_back(a);else crosses=true;
+                    // clip_poly_* skips a crossing when its inside endpoint is
+                    // already on the plane; emitting it again creates zero-area
+                    // packets and changes the front/back triangulation.
+                    if(inside!=next && (inside?a.z:b.z)>view.near_z){
+                        auto crossing=intersection(a,b,a.z-view.near_z,b.z-view.near_z,a.pz-view.near_z,b.pz-view.near_z,view.near_z);
+                        crossing.z=view.near_z; // original near-plane SH override
+                        if(precise)crossing.pz=std::max(crossing.pz,double(view.near_z));
+                        clipped.push_back(crossing);
                     }
                 }
-                clipped.swap(output);
+                if(crosses) ++stats.near_clipped;
+                // clip_poly_* applies the near plane followed by the four camera
+                // side planes, carrying position, UV and color through each cut.
+                // Billboard quads use the original direct packet path instead.
+                if(!direct_clipped_texture && (!primitive.average_depth || billboard_clip) && (!view.sky_projection || sky_clip) && !view.wheel_projection)for(const auto& plane:view.clip_planes){
+                    if(plane==ShortVector{} || clipped.size()<3)continue;
+                    auto distance=[&](const Vertex& v){
+                        double dot=plane[0]*v.x+plane[1]*v.y+plane[2]*v.z;
+                        return fixed_clip?double(std::clamp<std::int64_t>(std::int64_t(dot)>>12,-32768,32767)):dot;
+                    };
+                    // clip_poly_* snapshots the original outcode union (offset
+                    // 186) before clipping. New intersections do not add planes
+                    // to that mask, even if integer rounding crosses a boundary.
+                    if(fixed_clip && std::none_of(input.begin(),input.begin()+piece_vertices,
+                            [&](const auto& v){return distance(v)<0;}))continue;
+                    bool any_inside=false,any_outside=false;
+                    for(const auto& v:clipped){if(distance(v)>=0)any_inside=true;else any_outside=true;}
+                    if(!any_outside)continue;
+                    if(!any_inside){clipped.clear();break;}
+                    output.clear();
+                    for(unsigned i=0;i<clipped.size();++i){const auto& a=clipped[i];const auto& b=clipped[(i+1)%clipped.size()];
+                        double da=distance(a),db=distance(b);bool inside=da>=0,next=db>=0;
+                        if(inside)output.push_back(a);
+                        if(inside!=next && (inside?da:db)>0){
+                            auto precise_distance=[&](const Vertex& v){return plane[0]*v.px+plane[1]*v.py+plane[2]*v.pz;};
+                            output.push_back(intersection(a,b,da,db,precise_distance(a),precise_distance(b)));
+                        }
+                    }
+                    clipped.swap(output);
+                }
             }
             if(fixed_clip && textured)for(auto& v:clipped){v.u=int(v.u)>>7;v.v=int(v.v)>>7;}
             // Original clip_poly_* consumes the front and back of the clipped
@@ -525,12 +697,19 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
             auto emit=[&](unsigned a,unsigned b,unsigned c){
                 const Vertex* v[]={&clipped[a],&clipped[b],&clipped[c]};
                 std::array<std::uint32_t,9> packet;unsigned words=0;
+                unsigned screen[3];
+                const unsigned corners[]={a,b,c};
                 unsigned code=0x20000000u|(textured?0x04000000u:0)|(gouraud?0x10000000u:0)|(primitive.words[3]&0x03000000u);
                 for(unsigned k=0;k<3;++k) {
                     // Retain flat versus Gouraud shading: the distinction
                     // controls dithering even when all vertex colors agree.
                     if(k==0 || gouraud)packet[words++]=(color(*v[k])|(k==0?code:0));
-                    packet[words++]=(project(*v[k],view));
+                    // Reuse projection only for unchanged model corners.
+                    const auto i=corners[k];
+                    const bool original=points && i<primitive.vertex_count && pieces.size()==1 &&
+                        v[k]->x==vertices[i].x && v[k]->y==vertices[i].y && v[k]->z==vertices[i].z;
+                    screen[k]=original?projected(i):project(*v[k],view);
+                    packet[words++]=screen[k];
                     if(textured) packet[words++]=(uv(*v[k])|(k==0?(palette&65535)<<16:k==1?(page&65535)<<16:0));
                 }
                 if(precise){
@@ -543,7 +722,7 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
                         const auto& p=*v[k];
                         if(!(p.pz>=1.0)){usable=false;break;}
                         const double sx=view.center_x+p.px*view.focal/p.pz,sy=view.center_y-p.py*view.focal/p.pz;
-                        const unsigned xy=project(p,view);
+                        const unsigned xy=screen[k];
                         const int ix=static_cast<std::int16_t>(xy),iy=static_cast<std::int16_t>(xy>>16);
                         if(!(sx>=view.screen.min_x && sx<=view.screen.max_x && sy>=view.screen.min_y && sy<=view.screen.max_y) || std::abs(sx-ix)>8 || std::abs(sy-iy)>8){usable=false;break;}
                         out[k]={sx,sy,1.0/p.pz,p.pu,p.pv};
@@ -564,7 +743,12 @@ ModelDrawStats ModelDrawQueue::append(const CarModelLod& model,const ModelView& 
             }
         }
         chain.word_count=std::uint32_t(words_.size())-chain.word_begin;
-        if(chain.word_count){chain.size_count=std::uint32_t(sizes_.size())-chain.size_begin;chain.precise_count=std::uint32_t(precise_.size())-chain.precise_begin;jobs_.push_back(chain);}
+        if(chain.word_count){
+            chain.size_count=std::uint32_t(sizes_.size())-chain.size_begin;
+            chain.precise_count=std::uint32_t(precise_.size())-chain.precise_begin;
+            if(face)jobs_.back()=chain;
+            else jobs_.push_back(chain);
+        }
     }
     return stats;
 }
@@ -601,6 +785,10 @@ void ModelDrawQueue::append_light_flare(int x,int y,int radius,int facing,std::u
 }
 void ModelDrawQueue::append_queue(ModelDrawQueue&& other) {
     const auto words=std::uint32_t(words_.size()),sizes=std::uint32_t(sizes_.size()),precise=std::uint32_t(precise_.size());
+    for(auto& model:other.models_){
+        model.before+=jobs_.size();
+        models_.push_back(std::move(model));
+    }
     jobs_.reserve(jobs_.size()+other.jobs_.size());
     for(auto job:other.jobs_){job.word_begin+=words;job.size_begin+=sizes;job.precise_begin+=precise;jobs_.push_back(job);}
     words_.insert(words_.end(),other.words_.begin(),other.words_.end());
@@ -609,15 +797,45 @@ void ModelDrawQueue::append_queue(ModelDrawQueue&& other) {
     other.clear();
 }
 void ModelDrawQueue::clear() {
-    jobs_.clear();words_.clear();sizes_.clear();precise_.clear();
+    models_.clear();jobs_.clear();words_.clear();sizes_.clear();precise_.clear();
 }
 void ModelDrawQueue::draw(PrimitiveRenderer& renderer) {
+    auto* backend=models_.empty()?nullptr:scene_compute();
+    const bool gpu_ordered=resolve_scene(backend);
     // Original ordering tables prepend. Reverse first to preserve that order
     // for equal depths, then sort back to front without changing ties.
     std::optional<ProfileScope> section(std::in_place,ProfileSection::DrawSort);
     frame_profile_count(ProfileSection::CountJobs,jobs_.size());
-    std::reverse(jobs_.begin(),jobs_.end());
-    std::stable_sort(jobs_.begin(),jobs_.end(),[](const Job& a,const Job& b){return a.depth>b.depth;});
+    // Race ordering tables use 32-unit buckets. Include headroom for
+    // biased surfaces and fall back for arbitrary model and flare depths.
+    auto bucket_sort=[&] {
+        if(jobs_.size()<512)return false;
+        constexpr unsigned buckets=8192;
+        thread_local std::array<std::size_t,buckets> ends;
+        ends.fill(0);
+        unsigned highest=0;
+        for(const auto& job:jobs_){
+            const double key=job.depth/32;
+            if(!(key>=0 && key<buckets) || unsigned(key)*32.0!=job.depth)return false;
+            highest=std::max(highest,unsigned(key));
+            ++ends[unsigned(key)];
+        }
+        std::size_t count=0;
+        for(unsigned i=highest+1;i>0;--i){
+            count+=ends[i-1];
+            ends[i-1]=count;
+        }
+        thread_local std::vector<Job> sorted;
+        sorted.resize(jobs_.size());
+        // Filling each bucket backwards reproduces prepend order for ties.
+        for(const auto& job:jobs_)sorted[--ends[unsigned(job.depth/32)]]=job;
+        jobs_.swap(sorted);
+        return true;
+    };
+    if(!gpu_ordered && !bucket_sort()){
+        std::reverse(jobs_.begin(),jobs_.end());
+        std::stable_sort(jobs_.begin(),jobs_.end(),[](const Job& a,const Job& b){return a.depth>b.depth;});
+    }
     section.emplace(ProfileSection::DrawSubmit);
     const std::span<const std::uint32_t> words(words_);
     const std::span<const PreciseVertex> precise_vertices(precise_);

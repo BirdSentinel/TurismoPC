@@ -5,6 +5,7 @@
 #include <cmath>
 #include <climits>
 #include <cstdlib>
+#include <cstring>
 #include <condition_variable>
 #include <exception>
 #include <execution>
@@ -449,6 +450,8 @@ void PrimitiveRenderer::set_output_viewport(int x, int y, int width, int height,
 }
 void PrimitiveRenderer::clear_output_target() {
     pending_.clear();
+    gpu_converted_.clear();
+    target_region_ = {};
     if (gpu_.target) {
         if (gpu_.alive()) gpu_.backend->destroy_surface(gpu_.target);
         gpu_.target = 0; gpu_.target_width = gpu_.target_height = 0;
@@ -514,12 +517,59 @@ void PrimitiveRenderer::triangle_target(const double* lx, const double* ly, cons
     if (dry_) return;
     constexpr int subpixel = 256;
     if (textured && ((page_ >> 7) & 3) == 3) throw std::runtime_error("Reserved texture depth");
+    // PS1 projection often collapses distant triangles. Equal endpoints
+    // and axis-aligned zero extents stay degenerate after viewport mapping
+    // and subpixel rounding. Avoid uploading and binning these at all.
+    if ((lx[0] == lx[1] && lx[1] == lx[2]) || (ly[0] == ly[1] && ly[1] == ly[2]) ||
+        (lx[0] == lx[1] && ly[0] == ly[1]) || (lx[1] == lx[2] && ly[1] == ly[2]) ||
+        (lx[2] == lx[0] && ly[2] == ly[0])) return;
     double X[3], Y[3];
     std::int64_t qx[3], qy[3];
     for (int i = 0; i < 3; ++i) {
         if (!std::isfinite(lx[i]) || !std::isfinite(ly[i])) return;
         X[i] = map_x(lx[i]); Y[i] = map_y(ly[i]);
         if (std::abs(X[i]) > 1e6 || std::abs(Y[i]) > 1e6) return;
+    }
+    // The CPU needs clipped bounds for stable tile lists, but the GPU
+    // can construct the complete triangle from the unrounded vertices.
+    const auto clip = target_clip();
+    auto low = [](double a) { return int(std::floor(a - 0.5)); };
+    const int x0 = std::max(clip.x0, low(std::min({X[0], X[1], X[2]})));
+    const int x1 = std::min(clip.x1, low(std::max({X[0], X[1], X[2]})) + 1);
+    const int y0 = std::max(clip.y0, low(std::min({Y[0], Y[1], Y[2]})));
+    const int y1 = std::min(clip.y1, low(std::max({Y[0], Y[1], Y[2]})) + 1);
+    if (x0 > x1 || y0 > y1) return;
+    if (setup_worker_ || (gpu_.target && gpu_.backend->triangle_setup())) {
+        auto& cmd = gpu_converted_.emplace_back();
+        cmd.set_int(0,x0); cmd.set_int(1,y0); cmd.set_int(2,x1); cmd.set_int(3,y1);
+        cmd.w[GpuCommand::Flags] = GpuCommand::SetupTriangle |
+            (textured ? GpuCommand::Textured : 0u) | (raw ? GpuCommand::Raw : 0u) |
+            (blend ? GpuCommand::Blend : 0u) | (dither ? GpuCommand::Dither : 0u) |
+            (force_mask_ ? GpuCommand::ForceMask : 0u) | (check_mask_ ? GpuCommand::CheckMask : 0u) |
+            (textured && pv ? GpuCommand::Perspective : 0u);
+        cmd.w[GpuCommand::Page] = page_; cmd.w[GpuCommand::Window] = window_; cmd.w[GpuCommand::Clut] = clut;
+        // setup.comp reads X, Y, U, V, reciprocal depth and the sample origin.
+        double data[17];
+        for (int i=0; i<3; ++i) {
+            cmd.w[GpuCommand::R+i] = unsigned(iv[i].r) | (unsigned(iv[i].g)<<8) | (unsigned(iv[i].b)<<16);
+            data[i] = X[i]; data[3+i] = Y[i];
+            data[6+i] = pv ? pv[i].u : iv[i].u;
+            data[9+i] = pv ? pv[i].v : iv[i].v;
+            data[12+i] = pv ? pv[i].inv_z : 1.0;
+        }
+        data[15] = x0 + (0.5 - 0.5 * unit_x());
+        data[16] = y0 + (0.5 - 0.5 * scale_y_);
+        std::memcpy(cmd.w.data()+GpuCommand::Data, data, sizeof(data));
+        if (target_region_.empty()) target_region_ = {x0,y0,x1,y1};
+        else {
+            target_region_.x0 = std::min(target_region_.x0,x0);
+            target_region_.y0 = std::min(target_region_.y0,y0);
+            target_region_.x1 = std::max(target_region_.x1,x1);
+            target_region_.y1 = std::max(target_region_.y1,y1);
+        }
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
         qx[i] = std::llround(X[i] * subpixel); qy[i] = std::llround(Y[i] * subpixel);
     }
     auto area = (qx[1] - qx[0]) * (qy[2] - qy[0]) - (qy[1] - qy[0]) * (qx[2] - qx[0]);
@@ -531,13 +581,7 @@ void PrimitiveRenderer::triangle_target(const double* lx, const double* ly, cons
     for (int i = 0; i < 3; ++i) { c.px[i] = qx[order[i]]; c.py[i] = qy[order[i]]; }
     auto top_left = [&](int p, int r) { return c.py[r] < c.py[p] || (c.py[r] == c.py[p] && c.px[r] > c.px[p]); };
     c.ab = top_left(0, 1); c.bc = top_left(1, 2); c.ca = top_left(2, 0);
-    const auto bounds = target_clip();
-    auto lowest = [](double v) { return int(std::floor(v - 0.5)); };
-    c.x0 = std::max(bounds.x0, lowest(std::min({X[0], X[1], X[2]})));
-    c.x1 = std::min(bounds.x1, lowest(std::max({X[0], X[1], X[2]})) + 1);
-    c.y0 = std::max(bounds.y0, lowest(std::min({Y[0], Y[1], Y[2]})));
-    c.y1 = std::min(bounds.y1, lowest(std::max({Y[0], Y[1], Y[2]})) + 1);
-    if (c.x0 > c.x1 || c.y0 > c.y1) return;
+    c.x0 = x0; c.y0 = y0; c.x1 = x1; c.y1 = y1;
     // Attribute planes over target coordinates, from the unrounded positions.
     const double det = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
     if (det == 0) return;
@@ -574,7 +618,7 @@ void PrimitiveRenderer::triangle_target(const double* lx, const double* ly, cons
     }
     // Attribute sample offset: half a logical pixel before the target centre.
     c.sample_x = 0.5 - 0.5 * unit_x(); c.sample_y = 0.5 - 0.5 * scale_y_;
-    pending_.push_back(c);
+    queue_target(c);
 }
 void PrimitiveRenderer::rectangle_target(int x, int y, int width, int height, int u, int v, unsigned clut, int r, int g, int b, bool textured, bool raw, bool blend) {
     if (dry_) return;
@@ -593,7 +637,7 @@ void PrimitiveRenderer::rectangle_target(int x, int y, int width, int height, in
     c.row_scale = 1.0 / scale_y_; c.row_offset = unmap_y(0) - y;
     c.u = u; c.v = v; c.width = width; c.height = height; c.clut = clut;
     c.r = r; c.g = g; c.b = b; c.textured = textured; c.raw = raw; c.blend = blend;
-    pending_.push_back(c);
+    queue_target(c);
 }
 void PrimitiveRenderer::line_target(int x0, int y0, int x1, int y1, unsigned command, bool blend) {
     if (dry_) return;
@@ -606,7 +650,7 @@ void PrimitiveRenderer::line_target(int x0, int y0, int x1, int y1, unsigned com
     c.x0 = bounds.x0; c.y0 = bounds.y0; c.x1 = bounds.x1; c.y1 = bounds.y1;
     if (c.x0 > c.x1 || c.y0 > c.y1) return;
     c.color = command; c.blend = blend; c.dither = (page_ & 0x200) != 0;
-    pending_.push_back(c);
+    queue_target(c);
 }
 void PrimitiveRenderer::copy_target_setup(const PrimitiveRenderer& s) {
     target_width_ = s.target_width_; target_height_ = s.target_height_;
@@ -652,8 +696,28 @@ void PrimitiveRenderer::submit_batch(std::span<const BatchItem> items) {
     tracker.copy_target_setup(*this); tracker.dry_ = true;
     for (std::size_t k = 0; k < chunks; ++k) {
         auto& worker = *pool.list[k];
-        worker.copy_target_setup(tracker); worker.dry_ = false; worker.pending_.clear();
-        run(tracker, parts[k]);
+        worker.copy_target_setup(tracker); worker.dry_ = false;
+        worker.gpu_worker_ = gpu_.target != 0;
+        worker.setup_worker_ = worker.gpu_worker_ && gpu_.backend->triangle_setup();
+        worker.pending_.clear();
+        worker.gpu_converted_.clear();
+        worker.target_region_ = {};
+        // In a run of ordinary model triangles only the last textured
+        // packet affects the next worker (texture page). Preserve the full
+        // state walk for compound packets, state changes and other shapes.
+        const BatchItem* last_textured = nullptr;
+        for (const auto& item : parts[k]) {
+            const unsigned op = item.words.empty() ? 0 : item.words.front() >> 24;
+            if ((op & 0xe8u) == 0x20u &&
+                item.words.size() == 4u + ((op & 4u) ? 3u : 0u) + ((op & 16u) ? 2u : 0u)) {
+                if (op & 4u) last_textured = &item;
+                continue;
+            }
+            if (last_textured) tracker.submit(last_textured->words);
+            last_textured = nullptr;
+            tracker.submit(item.words);
+        }
+        if (last_textured) tracker.submit(last_textured->words);
     }
     std::vector<std::exception_ptr> errors(chunks);
     std::vector<std::size_t> order(chunks);
@@ -664,8 +728,7 @@ void PrimitiveRenderer::submit_batch(std::span<const BatchItem> items) {
     // A serial loop stops at the first failing packet: keep everything queued
     // before it, then report it.
     for (std::size_t k = 0; k < chunks; ++k) {
-        auto& queued = pool.list[k]->pending_;
-        pending_.insert(pending_.end(), queued.begin(), queued.end());
+        merge_target(*pool.list[k]);
         if (errors[k]) std::rethrow_exception(errors[k]);
     }
     page_ = tracker.page_; window_ = tracker.window_;

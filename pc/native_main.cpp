@@ -35,6 +35,8 @@
 #include <fstream>
 #include "render_settings.hpp"
 #include "frame_profile.hpp"
+#include "gpu_backend.hpp"
+#include "scene_gpu.hpp"
 
 using namespace turismo;
 namespace {
@@ -118,7 +120,7 @@ int main(int argc, char** argv) {
         bool boot_test = false, smoke_test = false, arcade_smoke = false;
         bool list_controllers=false;
         unsigned benchmark_frames=0;
-        bool benchmark_wide=false;
+        bool benchmark_wide=false, uncapped=false, gpu_scene=false;
         std::optional<int> benchmark_resolution;
         std::optional<unsigned> license_test;
         std::optional<GeometryMode> geometry_override;
@@ -135,10 +137,16 @@ int main(int argc, char** argv) {
             else if (arg == "--list-controllers") list_controllers=true;
             else if (arg == "--render-benchmark" && i+1 < argc){auto value=std::string(argv[++i]);std::size_t end=0;auto frames=std::stoul(value,&end);if(end!=value.size() || frames<1 || frames>100000)throw std::invalid_argument("Benchmark frames must be 1..100000");benchmark_frames=static_cast<unsigned>(frames);}
             else if (arg == "--benchmark-resolution" && i+1 < argc){int lines;if(!parse_race_resolution(argv[++i],lines))throw std::invalid_argument("Invalid benchmark resolution");benchmark_resolution=lines;}
+            else if (arg == "--gpu-scene") {
+                gpu_scene=true;
+                if(!SDL_SetEnvironmentVariable(SDL_GetEnvironment(),"TURISMO_GPU_SCENE","1",true))
+                    throw std::runtime_error(SDL_GetError());
+            }
+            else if (arg == "--uncapped") uncapped=true;
             else if (arg == "--benchmark-wide")benchmark_wide=true;
             else if (arg == "--geometry" && i+1 < argc){GeometryMode mode;if(!parse_geometry_mode(argv[++i],mode))throw std::invalid_argument("--geometry must be ps1 or fixed");geometry_override=mode;}
             else if (arg == "--license-test" && i+1 < argc){auto value=std::string(argv[++i]);std::size_t end=0;auto id=std::stoul(value,&end);if(end!=value.size() || id>=24)throw std::invalid_argument("License test index must be 0..23");license_test=static_cast<unsigned>(id);}
-            else throw std::runtime_error("Usage: turismo [--data DIR] [--boot-test --assets DIR] [--smoke-test] [--arcade-smoke-test] [--capture DIR] [--save-file FILE] [--license-test 0..23] [--negcon-config FILE] [--list-controllers] [--geometry ps1|fixed] [--render-benchmark FRAMES]");
+            else throw std::runtime_error("Usage: turismo [--data DIR] [--boot-test --assets DIR] [--smoke-test] [--arcade-smoke-test] [--capture DIR] [--save-file FILE] [--license-test 0..23] [--negcon-config FILE] [--list-controllers] [--geometry ps1|fixed] [--uncapped] [--gpu-scene] [--render-benchmark FRAMES]");
         }
         interactive_run=!(boot_test || smoke_test || arcade_smoke || list_controllers || benchmark_frames);
         if((benchmark_resolution || benchmark_wide) && !benchmark_frames)throw std::invalid_argument("Benchmark options require --render-benchmark");
@@ -192,6 +200,12 @@ int main(int argc, char** argv) {
             set_race_resolution(0); // native: races render at the panel's 800 lines
         }
         load_render_settings(graphics_config);
+        if(gpu_scene || uncapped)set_renderer_kind(RendererKind::Vulkan);
+        if(uncapped){
+            set_vsync_enabled(false);
+            set_frame_rate_mode(FrameRateMode::Unlocked);
+            set_frame_rate_limit(0);
+        }
         if(geometry_override)set_geometry_mode(*geometry_override);
         if(benchmark_frames){
             SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER,"dummy",SDL_HINT_OVERRIDE);
@@ -217,6 +231,10 @@ int main(int argc, char** argv) {
             frame_profile_enable(false);
             auto& profile=frame_profile();auto frames=profile.calls[unsigned(ProfileSection::Frame)].load();
             std::cout<<"Render benchmark: "<<frames<<" frames, resolution="<<race_resolution_name(race_resolution())<<" (120 warmup ticks, fixed physics, VSync off)\n";
+            std::cout<<"Triangle setup: "<<(gpu_backend() && gpu_backend()->triangle_setup() ? "GPU" : "CPU")<<"\n";
+            std::cout<<"Race scene: "<<(scene_compute() ? "GPU" : "CPU")<<"\n";
+            const auto render_ns=profile.ns[unsigned(ProfileSection::Frame)].load();
+            if(render_ns)std::cout<<"Render throughput (draw only): "<<frames*1e9/render_ns<<" FPS\n";
             auto [window_width,window_height]=platform.output_size();
             auto layout=race_frame_layout(window_width,window_height);
             std::cout<<"Render target: "<<layout.width<<'x'<<layout.height<<", geometry="<<geometry_mode_name(geometry_mode())<<'\n';

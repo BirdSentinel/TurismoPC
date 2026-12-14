@@ -5,7 +5,7 @@
 set -e
 cd "$(dirname "$0")"
 GLSLANG=${GLSLANG:-glslangValidator}
-for shader in raster.comp bin.comp bin_ballot.comp present.vert present.frag; do
+for shader in scene.comp order.comp setup.comp raster.comp bin.comp bin_ballot.comp present.vert present.frag; do
     name=$(echo "$shader" | tr . _)
     "$GLSLANG" -V --target-env vulkan1.2 --vn "spv_$name" -o "$shader.spv.h" "$shader"
 done

@@ -8,7 +8,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
-#include <execution>
 #include <stdexcept>
 
 namespace turismo {
@@ -216,6 +215,7 @@ void PrimitiveRenderer::detach_gpu() {
         }
     } else if (has_output_target()) target_.assign(std::size_t(target_width_) * target_height_, 0);
     gpu_.release();
+    gpu_converted_.clear(); target_region_ = {};
     gpu_pending_.clear(); gpu_written_.clear(); gpu_sampled_.clear(); gpu_region_ = {};
 }
 void PrimitiveRenderer::sync_vram() const {
@@ -227,34 +227,33 @@ void PrimitiveRenderer::sync_vram() const {
     }
     gpu_.vram_stale = false;
 }
+// Pack while the setup data is hot. Workers only touch their own vectors,
+// never the backend. The caller joins the packed spans in packet order.
+void PrimitiveRenderer::queue_target(const TargetCommand& command) {
+    if (!gpu_.target && !gpu_worker_) {
+        pending_.push_back(command);
+        return;
+    }
+    gpu_converted_.push_back(convert(command));
+    target_region_ = unite(target_region_, {command.x0, command.y0, command.x1, command.y1});
+}
+void PrimitiveRenderer::merge_target(PrimitiveRenderer& worker) {
+    if (worker.gpu_worker_) {
+        gpu_converted_.insert(gpu_converted_.end(), worker.gpu_converted_.begin(), worker.gpu_converted_.end());
+        target_region_ = unite(target_region_, worker.target_region_);
+    } else {
+        pending_.insert(pending_.end(), worker.pending_.begin(), worker.pending_.end());
+    }
+}
 void PrimitiveRenderer::flush_gpu() {
-    if (!gpu_.alive()) { pending_.clear(); gpu_pending_.clear(); return; }
-    if (!pending_.empty()) {
-        if (gpu_.target) {
-            ProfileScope scope(ProfileSection::FlushConvert);
-            // Independent per command: convert in parallel chunks.
-            gpu_converted_.resize(pending_.size());
-            constexpr std::size_t chunk = 512;
-            const std::size_t chunks = (pending_.size() + chunk - 1) / chunk;
-            std::vector<GpuRect> regions(chunks);
-            std::vector<std::size_t> order(chunks);
-            for (std::size_t k = 0; k < chunks; ++k) order[k] = k;
-            auto convert_chunk = [&](std::size_t k) {
-                GpuRect r;
-                for (std::size_t i = k * chunk, end = std::min(pending_.size(), i + chunk); i < end; ++i) {
-                    const auto& command = pending_[i];
-                    gpu_converted_[i] = convert(command);
-                    r = unite(r, {command.x0, command.y0, command.x1, command.y1});
-                }
-                regions[k] = r;
-            };
-            if (chunks > 1 && parallel_draw()) std::for_each(std::execution::par, order.begin(), order.end(), convert_chunk);
-            else for (auto k : order) convert_chunk(k);
-            GpuRect region;
-            for (const auto& r : regions) region = unite(region, r);
-            gpu_.backend->draw(gpu_.target, gpu_.vram, gpu_converted_, region);
-        }
-        pending_.clear();
+    if (!gpu_.alive()) {
+        pending_.clear(); gpu_pending_.clear(); gpu_converted_.clear(); target_region_ = {};
+        return;
+    }
+    if (!gpu_converted_.empty()) {
+        if (gpu_.target) gpu_.backend->draw(gpu_.target, gpu_.vram, gpu_converted_, target_region_);
+        gpu_converted_.clear();
+        target_region_ = {};
     }
     if (!gpu_pending_.empty()) {
         gpu_.backend->draw(gpu_.vram, gpu_.vram, gpu_pending_, gpu_region_);
@@ -297,12 +296,30 @@ void PrimitiveRenderer::gpu_triangle(Vertex a, Vertex b, Vertex c, unsigned clut
     int miny = std::max({0, clip_top_, std::min({a.y, b.y, c.y})});
     int maxy = std::min({511, clip_bottom_, std::max({a.y, b.y, c.y})});
     if (minx > maxx || miny > maxy) return;
+    GpuCommand cmd;
+    set_bounds(cmd, minx, miny, maxx, maxy);
+    // VRAM hazards split HUD draws into many tiny batches. Avoid a
+    // separate setup dispatch until the batch has enough commands.
+    if (gpu_pending_.size() >= 16 && gpu_.backend->triangle_setup()) {
+        cmd.w[GpuCommand::Flags] = GpuCommand::TriangleQ12 | GpuCommand::SetupTriangle |
+            (textured ? GpuCommand::Textured : 0u) | (raw ? GpuCommand::Raw : 0u) |
+            (blend ? GpuCommand::Blend : 0u) | (dither ? GpuCommand::Dither : 0u);
+        cmd.w[GpuCommand::Page] = page_; cmd.w[GpuCommand::Window] = window_; cmd.w[GpuCommand::Clut] = clut;
+        const Vertex* vertices[] = {&a,&b,&c};
+        for (int i=0; i<3; ++i) {
+            const auto& v = *vertices[i];
+            cmd.set_int(GpuCommand::Data+i,v.x);
+            cmd.set_int(GpuCommand::Data+3+i,v.y);
+            cmd.w[GpuCommand::Data+6+i] = unsigned(v.r) | (unsigned(v.g)<<8) | (unsigned(v.b)<<16);
+            cmd.w[GpuCommand::Data+9+i] = unsigned(v.u) | (unsigned(v.v)<<8);
+        }
+        queue_vram(cmd,textured,clut);
+        return;
+    }
     const bool ab=top_left(a,b),bc=top_left(b,c),ca=top_left(c,a);
     const bool constant=(a.r==b.r && a.r==c.r && a.g==b.g && a.g==c.g && a.b==b.b && a.b==c.b) || (textured && raw);
     const Vertex* origin=&a;
     for(const Vertex* p:{&b,&c})if(p->x<origin->x || (p->x==origin->x && p->y<origin->y))origin=p;
-    GpuCommand cmd;
-    set_bounds(cmd, minx, miny, maxx, maxy);
     int slot = 0;
     auto gradient=[&](int Vertex::* member){
         auto dx=((std::int64_t(b.*member-a.*member)*(c.y-a.y)-std::int64_t(c.*member-a.*member)*(b.y-a.y))*4096)/area;
@@ -350,6 +367,25 @@ void PrimitiveRenderer::gpu_triangle_precise(const Vertex* iv, const PreciseVert
     const PreciseVertex* p[3] = {&pv[order[0]], &pv[order[1]], &pv[order[2]]};
     GpuCommand cmd;
     set_bounds(cmd, minx, miny, maxx, maxy);
+    // VRAM hazards split HUD draws into many tiny batches. Avoid a
+    // separate setup dispatch until the batch has enough commands.
+    if (gpu_pending_.size() >= 16 && gpu_.backend->triangle_setup()) {
+        cmd.w[GpuCommand::Flags] = GpuCommand::TriangleFloat | GpuCommand::SetupTriangle |
+            (textured ? GpuCommand::Textured | GpuCommand::Perspective : 0u) | (raw ? GpuCommand::Raw : 0u) |
+            (blend ? GpuCommand::Blend : 0u) | (dither ? GpuCommand::Dither : 0u);
+        cmd.w[GpuCommand::Page] = page_; cmd.w[GpuCommand::Window] = window_; cmd.w[GpuCommand::Clut] = clut;
+        cmd.w[GpuCommand::Color] = subpixel; // VRAM samples integer pixel positions
+        double data[17];
+        for (int i=0; i<3; ++i) {
+            cmd.w[GpuCommand::R+i] = unsigned(v[i]->r) | (unsigned(v[i]->g)<<8) | (unsigned(v[i]->b)<<16);
+            data[i] = double(px[i])/subpixel; data[3+i] = double(py[i])/subpixel;
+            data[6+i] = p[i]->u; data[9+i] = p[i]->v; data[12+i] = p[i]->inv_z;
+        }
+        data[15] = minx; data[16] = miny;
+        std::memcpy(cmd.w.data()+GpuCommand::Data,data,sizeof(data));
+        queue_vram(cmd,textured,clut);
+        return;
+    }
     set_edges(cmd, px, py, subpixel, 0);
     // Barycentric interpolation equals the plane through the three
     // (rounded) vertices, over whole-pixel coordinates.

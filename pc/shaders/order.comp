@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Descending bucket then descending original index (the PS1 OT prepends).
+// Local bitonic sort, then merge adjacent runs by parallel binary rank.
+layout(local_size_x=128) in;
+layout(push_constant) uniform Push { uint64_t keys, src, dst; uint count, run; } pc;
+shared uint localKeys[256], localIds[256];
+bool earlier(uint a,uint i,uint b,uint j) { return a>b || (a==b && i>j); }
+void main() {
+    uint i=gl_LocalInvocationID.x, base=gl_WorkGroupID.x*256u;
+    Uints keys=Uints(pc.keys), src=Uints(pc.src), dst=Uints(pc.dst);
+    if(pc.run==0u) {
+        for(uint k=i;k<256;k+=128) {
+            uint idx=base+k;
+            localIds[k]=idx; localKeys[k]=idx<pc.count ? keys.v[idx]+1u : 0u;
+        }
+        barrier();
+        for(uint size=2;size<=256;size*=2) for(uint stepSize=size/2;stepSize>0;stepSize/=2) {
+            uint a=i*2-(i&(stepSize-1)), b=a+stepSize;
+            if(earlier(localKeys[b],localIds[b],localKeys[a],localIds[a])==((a&size)==0u)) {
+                uint t=localKeys[a]; localKeys[a]=localKeys[b]; localKeys[b]=t;
+                t=localIds[a]; localIds[a]=localIds[b]; localIds[b]=t;
+            }
+            barrier();
+        }
+        for(uint k=i;k<256;k+=128) if(base+k<pc.count) dst.v[base+k]=localIds[k];
+    } else {
+        uint at=gl_GlobalInvocationID.x;
+        if(at>=pc.count) return;
+        uint id=src.v[at], key=keys.v[id], start=at&~(pc.run-1u);
+        uint other=start^pc.run, lo=other, hi=min(other+pc.run,pc.count);
+        while(lo<hi) {
+            uint mid=(lo+hi)/2, j=src.v[mid];
+            if(earlier(keys.v[j],j,key,id)) lo=mid+1; else hi=mid;
+        }
+        dst.v[min(start,other)+(at-start)+(lo-other)]=id;
+    }
+}

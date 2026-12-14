@@ -6,6 +6,7 @@
 // the last decade); otherwise construction throws and the platform falls
 // back to the software renderer.
 #include "gpu_backend.hpp"
+#include "scene_gpu.hpp"
 #include "formats.hpp"
 #include <SDL3/SDL.h>
 #include <memory>
@@ -20,10 +21,13 @@ struct PresentSource {
     GpuBackend::Surface surface{};
     int x{}, y{}, width{}, height{};
 };
-class VulkanRenderer final : public GpuBackend {
+class VulkanRenderer final : public GpuBackend, public SceneCompute {
 public:
     explicit VulkanRenderer(SDL_Window* window);
     ~VulkanRenderer() override;
+    bool scene_enabled() const noexcept override;
+    void transform_scene(SceneBatch&) override;
+    bool triangle_setup() const noexcept override;
     VulkanRenderer(const VulkanRenderer&) = delete;
     VulkanRenderer& operator=(const VulkanRenderer&) = delete;
     Surface create_surface(int width, int height) override;

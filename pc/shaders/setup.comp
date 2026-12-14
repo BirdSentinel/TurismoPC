@@ -1,0 +1,128 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// One invocation owns one command. Read all vertices before overwriting
+// the payload with the same planes and fixed-point edges as gpu_device.cpp.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint64_t commands; uint count; } pc;
+const uint F_SETUP = 1u << 19;
+
+dvec3 triple(Uints buf, uint p) {
+    return dvec3(packDouble2x32(uvec2(buf.v[p], buf.v[p+1])),
+                 packDouble2x32(uvec2(buf.v[p+2], buf.v[p+3])),
+                 packDouble2x32(uvec2(buf.v[p+4], buf.v[p+5])));
+}
+void put64(Uints buf, uint p, int64_t n) {
+    buf.v[p] = uint(n);
+    buf.v[p+1] = uint(n >> 32);
+}
+void plane(Uints buf, uint p, dvec3 x, dvec3 y, dvec3 a, double det, double fx, double fy, bool vram) {
+    precise double dx = ((a.y-a.x)*(y.z-y.x) - (a.z-a.x)*(y.y-y.x)) / det;
+    precise double dy = ((a.z-a.x)*(x.y-x.x) - (a.y-a.x)*(x.z-x.x)) / det;
+    precise double value;
+    if (vram)
+        value = a.x + (fx-x.x)*dx + (fy-y.x)*dy;
+    else value = a.x - x.x*dx - y.x*dy + fx*dx + fy*dy;
+    buf.v[p] = floatBitsToUint(float(dx));
+    buf.v[p+1] = floatBitsToUint(float(dy));
+    buf.v[p+2] = floatBitsToUint(float(value));
+}
+i64vec3 subpixels(dvec3 v) {
+    // Match llround, including negative halfway cases.
+    dvec3 a = abs(v * 256.0);
+    return i64vec3(sign(v) * (floor(a) + step(dvec3(0.5), fract(a))));
+}
+// Original 320x240 VRAM path. Coordinates are already wrapped and
+// counter-clockwise. Q12 division must truncate toward zero.
+void setupQ12(Uints buf, uint b, uint flags) {
+    uint p=b+W_DATA, e=b+2u*Q_EDGES;
+    i64vec3 x=i64vec3(int(buf.v[p]),int(buf.v[p+1]),int(buf.v[p+2]));
+    i64vec3 y=i64vec3(int(buf.v[p+3]),int(buf.v[p+4]),int(buf.v[p+5]));
+    uvec3 colors=uvec3(buf.v[p+6],buf.v[p+7],buf.v[p+8]);
+    uvec3 uv=uvec3(buf.v[p+9],buf.v[p+10],buf.v[p+11]);
+    int64_t area=(x.y-x.x)*(y.z-y.x)-(y.y-y.x)*(x.z-x.x);
+    uint origin=0;
+    for(uint j=0;j<3;++j) {
+        if(x[j]<x[origin] || (x[j]==x[origin] && y[j]<y[origin])) origin=j;
+        uint a=(j+1)%3, z=(j+2)%3;
+        int64_t dx=x[z]-x[a], dy=y[z]-y[a];
+        if(dy<0l || (dy==0l && dx>0l)) flags |= F_INC_BC << j;
+        put64(buf,e+2*j,dy*x[a]-dx*y[a]);
+        put64(buf,e+6+2*j,-dy);
+        put64(buf,e+12+2*j,dx);
+        buf.v[b+W_R+j]=(colors.x>>(j*8))&255u;
+    }
+    if(all(equal(colors,colors.xxx)) || (flags & (F_TEXTURED|F_RAW))==(F_TEXTURED|F_RAW))
+        flags |= F_CONSTANT;
+    uint count=(flags & F_TEXTURED)!=0u ? 5u : 3u;
+    for(uint j=(flags & F_CONSTANT)!=0u ? 3u : 0u; j<count; ++j) {
+        i64vec3 a=i64vec3(j<3 ? (colors>>(8*j))&255u : (uv>>(8*(j-3)))&255u);
+        int64_t dx=((a.y-a.x)*(y.z-y.x)-(a.z-a.x)*(y.y-y.x))*4096l/area;
+        int64_t dy=((a.z-a.x)*(x.y-x.x)-(a.y-a.x)*(x.z-x.x))*4096l/area;
+        put64(buf,p+6*j,dx);
+        put64(buf,p+6*j+2,dy);
+        put64(buf,p+6*j+4,a[origin]*4096l+2048l-x[origin]*dx-y[origin]*dy);
+    }
+    buf.v[b+W_FLAGS]=flags;
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    Uints buf = Uints(pc.commands);
+    uint b = i * CMD_WORDS, flags = buf.v[b+W_FLAGS];
+    if ((flags & F_SETUP) == 0u) return;
+    flags &= ~F_SETUP;
+    if ((flags & 15u) == KIND_TRI_Q12) { setupQ12(buf,b,flags); return; }
+    uint p = b + W_DATA;
+    dvec3 x = triple(buf,p), y = triple(buf,p+6);
+    dvec3 u = triple(buf,p+12), v = triple(buf,p+18), w = triple(buf,p+24);
+    double fx = packDouble2x32(uvec2(buf.v[p+30],buf.v[p+31]));
+    double fy = packDouble2x32(uvec2(buf.v[p+32],buf.v[p+33]));
+    i64vec3 qx = subpixels(x), qy = subpixels(y);
+    int64_t area = (qx.y-qx.x)*(qy.z-qy.x) - (qy.y-qy.x)*(qx.z-qx.x);
+    precise double det = (x.y-x.x)*(y.z-y.x) - (x.z-x.x)*(y.y-y.x);
+    uint e = b + 2u*Q_EDGES;
+    if (area == 0l || det == 0.0) {
+        // Keep bin offsets stable. Strict zero edges fail every coverage test.
+        for (uint j=0; j<18; ++j) buf.v[e+j] = 0u;
+        buf.v[b+W_FLAGS] = flags;
+        return;
+    }
+    if (area < 0l) { qx = qx.xzy; qy = qy.xzy; }
+    bool vram = buf.v[b+W_COLOR] == 16u;
+    int64_t halfSample = vram ? 0l : 128l;
+    for (uint j=0; j<3; ++j) {
+        uint a=(j+1)%3, z=(j+2)%3;
+        int64_t dx=qx[z]-qx[a], dy=qy[z]-qy[a];
+        if (dy < 0l || (dy == 0l && dx > 0l)) flags |= F_INC_BC << j;
+        put64(buf,e+2*j,dx*(halfSample-qy[a])-dy*(halfSample-qx[a]));
+        put64(buf,e+6+2*j,-dy*256l);
+        put64(buf,e+12+2*j,dx*256l);
+    }
+    uvec3 colors = uvec3(buf.v[b+W_R],buf.v[b+W_G],buf.v[b+W_B]);
+    if (all(equal(colors,colors.xxx)) || (flags & (F_TEXTURED|F_RAW)) == (F_TEXTURED|F_RAW))
+        flags |= F_CONSTANT;
+    for (uint j=0; j<3; ++j) {
+        uvec3 channel = (colors >> (8u*j)) & 255u;
+        buf.v[b+W_R+j] = channel.x;
+        if ((flags & F_CONSTANT) == 0u) plane(buf,p+3*j,x,y,dvec3(channel),det,fx,fy,vram);
+    }
+    if ((flags & F_TEXTURED) != 0u) {
+        precise double sum = w.x+w.y+w.z;
+        if ((flags & F_PERSPECTIVE) != 0u && all(greaterThan(w,dvec3(0))) && !isinf(sum)) {
+            w *= 3.0lf/sum;
+            plane(buf,p+15,x,y,w,det,fx,fy,vram);
+        } else {
+            flags &= ~F_PERSPECTIVE;
+            w = dvec3(1);
+        }
+        plane(buf,p+9,x,y,u*w,det,fx,fy,vram);
+        plane(buf,p+12,x,y,v*w,det,fx,fy,vram);
+        buf.v[b+W_A0] = uint(int(floor(min(u.x,min(u.y,u.z))+0.5)));
+        buf.v[b+W_A1] = uint(int(floor(max(u.x,max(u.y,u.z))+0.5)));
+        buf.v[b+W_A2] = uint(int(floor(min(v.x,min(v.y,v.z))+0.5)));
+        buf.v[b+W_A3] = uint(int(floor(max(v.x,max(v.y,v.z))+0.5)));
+    }
+    buf.v[b+W_FLAGS] = flags;
+}

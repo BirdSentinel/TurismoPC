@@ -364,6 +364,10 @@ CourseVisibility select_course_visibility(const RaceCourseAssets& assets,const C
         std::vector<bool> listed(assets.blocks.size(),false);double reach=0;
         for(auto entry:entries){unsigned block=entry&0x3fff;listed[block]=true;
             reach=std::max(reach,center_distance(block)+double(std::int32_t(word(assets.geometry,assets.blocks[block].header+44))));}
+        // Classify original far entries before extending the list. New
+        // entries already have a classification in the loop below.
+        if(view.draw_distance>1)for(auto block:batches[2])
+            if(classify_course_block(assets,block,view)==CourseBlockVisibility::Clipped)result.clipped_blocks.push_back(block);
         const double limit=reach*view.draw_distance;
         for(unsigned block=0;block<assets.blocks.size();++block){
             if(listed[block])continue;
@@ -375,9 +379,8 @@ CourseVisibility select_course_visibility(const RaceCourseAssets& assets,const C
             if(visibility==CourseBlockVisibility::Outside)continue;
             result.object_mask|=word(assets.geometry,assets.blocks[block].header+12);
             batches[2].push_back(block);
+            if(visibility==CourseBlockVisibility::Clipped)result.clipped_blocks.push_back(block);
         }
-        if(view.draw_distance>1)for(auto block:batches[2])
-            if(classify_course_block(assets,block,view)==CourseBlockVisibility::Clipped)result.clipped_blocks.push_back(block);
     }
     // Original draw_course_blocks emits the clipped list first, then the
     // fully inside list. Equal OT buckets retain this prepend order.
@@ -647,8 +650,10 @@ ModelDrawStats append_road(ModelDrawQueue& queue,const RaceCourseAssets& assets,
         // enough objects per task to amortize scheduling and concatenation.
         // Merge in original order so equal-depth drawing is unchanged.
         static const std::size_t threads=std::max(1u,std::thread::hardware_concurrency());
-        const std::size_t chunks=view.draw_distance>1?std::min(items,threads*4):std::min((items+3)/4,threads);
-        const std::size_t per=(items+chunks-1)/chunks;
+        const std::size_t per=std::max<std::size_t>(4,(objects.size()+threads*2-1)/(threads*2));
+        // A single road block can cost more than a group of scene objects.
+        // Schedule blocks individually to avoid grouping the nearest ones.
+        const std::size_t chunks=block_count+(objects.size()+per-1)/per;
         std::vector<ModelDrawQueue> local;
         auto& queues=pooled.owns_lock()?pool.queues:local;
         if(queues.size()<chunks)queues.resize(chunks);
@@ -656,7 +661,10 @@ ModelDrawStats append_road(ModelDrawQueue& queue,const RaceCourseAssets& assets,
         std::vector<std::size_t> order(chunks);for(std::size_t c=0;c<chunks;++c)order[c]=c;
         std::for_each(std::execution::par, order.begin(),order.end(),[&](std::size_t c){
             queues[c].clear();
-            for(std::size_t k=c*per;k<std::min(items,(c+1)*per);++k){auto s=item(k,queues[c]);
+            queues[c].defer_scene(queue.deferred_scene());
+            const auto first=c<block_count?c:block_count+(c-block_count)*per;
+            const auto last=c<block_count?c+1:std::min(items,first+per);
+            for(std::size_t k=first;k<last;++k){auto s=item(k,queues[c]);
                 stats[c].primitives+=s.primitives;stats[c].triangles+=s.triangles;stats[c].near_clipped+=s.near_clipped;stats[c].culled+=s.culled;}
         });
         section.emplace(ProfileSection::RoadConcat);

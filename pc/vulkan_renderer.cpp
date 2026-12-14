@@ -16,6 +16,9 @@
 namespace turismo {
 namespace {
 #include "shaders/raster.comp.spv.h"
+#include "shaders/setup.comp.spv.h"
+#include "shaders/scene.comp.spv.h"
+#include "shaders/order.comp.spv.h"
 #include "shaders/bin.comp.spv.h"
 #include "shaders/bin_ballot.comp.spv.h"
 #include "shaders/present.vert.spv.h"
@@ -78,7 +81,9 @@ struct VulkanRenderer::Impl {
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memory_properties{};
     VkDevice device = VK_NULL_HANDLE;
-    VkQueue queue = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE, scene_queue = VK_NULL_HANDLE;
+    unsigned scene_family = 0;
+    bool separate_scene_queue = false;
     std::uint32_t queue_family = 0;
     std::string name;
     // Swapchain.
@@ -94,6 +99,9 @@ struct VulkanRenderer::Impl {
     bool present_vsync = true;
     // Pipelines (push constants only; buffers are addressed directly).
     VkPipelineLayout compute_layout = VK_NULL_HANDLE, present_layout = VK_NULL_HANDLE;
+    bool fp64 = false;
+    VkPipeline scene = VK_NULL_HANDLE, order = VK_NULL_HANDLE;
+    VkPipeline setup = VK_NULL_HANDLE;
     VkPipeline raster = VK_NULL_HANDLE, binning = VK_NULL_HANDLE, presenting = VK_NULL_HANDLE;
     // Frames in flight: command buffer, upload arena and acquire semaphore.
     struct Slot {
@@ -113,7 +121,7 @@ struct VulkanRenderer::Impl {
         bool timed = false, marked = false;
         unsigned draws = 0; // timed draw() calls (3 timestamps each)
     };
-    Slot slots[2];
+    Slot slots[3]; // two frame slots and an independent scene slot
     unsigned current = 0;
     std::uint64_t submitted = 0, completed = 0;
     struct Retired { Buffer buffer; std::uint64_t serial; };
@@ -121,7 +129,7 @@ struct VulkanRenderer::Impl {
     struct SurfaceRecord { Buffer buffer; int width{}, height{}; };
     std::unordered_map<Surface, SurfaceRecord> surfaces;
     Surface next_surface = 1;
-    Buffer readback;
+    Buffer readback, scene_readback;
     GpuBins tile_lists;
     double timestamp_period = 0; // ns per tick, 0 = no timestamps
 
@@ -204,6 +212,19 @@ struct VulkanRenderer::Impl {
                 const int score = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 :
                                   properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
                 if (score > best) { best = score; physical = candidate; queue_family = i; name = properties.deviceName;
+                    const char* cpu_setup = SDL_getenv("TURISMO_CPU_SETUP");
+                    fp64 = features.features.shaderFloat64 && !(cpu_setup && *cpu_setup == '1');
+                    const auto* enabled = SDL_getenv("TURISMO_GPU_SCENE");
+                    scene_family=i;
+                    if(fp64 && enabled && *enabled=='1') {
+                        for(unsigned f=0;f<family_count;++f) {
+                            const auto candidateFlags=families[f].queueFlags;
+                            if((candidateFlags&VK_QUEUE_COMPUTE_BIT) && !(candidateFlags&VK_QUEUE_GRAPHICS_BIT)) {
+                                scene_family=f; break;
+                            }
+                        }
+                    }
+                    separate_scene_queue = scene_family==i && fp64 && enabled && *enabled == '1' && families[i].queueCount>1;
                     timestamp_period = families[i].timestampValidBits ? double(properties.limits.timestampPeriod) : 0; }
                 break;
             }
@@ -212,25 +233,30 @@ struct VulkanRenderer::Impl {
         vkGetPhysicalDeviceMemoryProperties(physical, &memory_properties);
     }
     void create_device() {
-        const float priority = 1.0f;
+        const float priority[] = {1.0f,1.0f};
         VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-        queue_info.queueFamilyIndex = queue_family; queue_info.queueCount = 1; queue_info.pQueuePriorities = &priority;
+        queue_info.queueFamilyIndex = queue_family; queue_info.queueCount = separate_scene_queue ? 2 : 1; queue_info.pQueuePriorities = priority;
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         f12.bufferDeviceAddress = VK_TRUE;
         VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
         f11.storageBuffer16BitAccess = VK_TRUE; f11.pNext = &f12;
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        features.features.shaderFloat64 = fp64;
         features.features.shaderInt64 = VK_TRUE; features.pNext = &f11;
         const char* extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
         VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         info.pNext = &features;
-        info.queueCreateInfoCount = 1; info.pQueueCreateInfos = &queue_info;
+        VkDeviceQueueCreateInfo queues[]={queue_info,queue_info};
+        queues[1].queueFamilyIndex=scene_family;
+        queues[1].queueCount=1;
+        info.queueCreateInfoCount = scene_family==queue_family?1:2; info.pQueueCreateInfos = queues;
         info.enabledExtensionCount = 1; info.ppEnabledExtensionNames = extensions;
         check(vkCreateDevice(physical, &info, nullptr, &device), "vkCreateDevice");
 #define TURISMO_LOAD(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name)); if (!name) throw std::runtime_error("Vulkan: missing " #name);
         TURISMO_VK_DEVICE_FUNCTIONS(TURISMO_LOAD)
 #undef TURISMO_LOAD
         vkGetDeviceQueue(device, queue_family, 0, &queue);
+        vkGetDeviceQueue(device, scene_family, separate_scene_queue ? 1 : 0, &scene_queue);
     }
     std::uint32_t memory_type(std::uint32_t bits, Memory kind) const {
         auto find = [&](VkMemoryPropertyFlags wanted) -> int {
@@ -317,6 +343,12 @@ struct VulkanRenderer::Impl {
             check(r, "vkCreateComputePipelines");
             return p;
         };
+        if (fp64) setup = compute(spv_setup_comp, sizeof(spv_setup_comp));
+        const auto* enabled = SDL_getenv("TURISMO_GPU_SCENE");
+        if (fp64 && enabled && *enabled == '1') {
+            scene = compute(spv_scene_comp, sizeof(spv_scene_comp));
+            order = compute(spv_order_comp, sizeof(spv_order_comp));
+        }
         raster = compute(spv_raster_comp, sizeof(spv_raster_comp));
         VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
@@ -466,7 +498,7 @@ struct VulkanRenderer::Impl {
     void create_slots() {
         for (auto& slot : slots) {
             VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-            pool.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT; pool.queueFamilyIndex = queue_family;
+            pool.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT; pool.queueFamilyIndex = &slot==&slots[2]?scene_family:queue_family;
             check(vkCreateCommandPool(device, &pool, nullptr, &slot.pool), "vkCreateCommandPool");
             VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
             allocate.commandPool = slot.pool; allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; allocate.commandBufferCount = 1;
@@ -475,7 +507,7 @@ struct VulkanRenderer::Impl {
             check(vkCreateFence(device, &fence, nullptr, &slot.fence), "vkCreateFence");
             VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
             check(vkCreateSemaphore(device, &semaphore, nullptr, &slot.acquired), "vkCreateSemaphore");
-            if (timestamp_period > 0) {
+            if (timestamp_period > 0 && &slot != &slots[2]) {
                 VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
                 query.queryType = VK_QUERY_TYPE_TIMESTAMP; query.queryCount = 3 + 3 * 20;
                 if (vkCreateQueryPool(device, &query, nullptr, &slot.queries) != VK_SUCCESS) slot.queries = VK_NULL_HANDLE;
@@ -563,6 +595,25 @@ struct VulkanRenderer::Impl {
             chunk = buffers.size() - 1; used = 0;
         }
     }
+    // Scene buffers never reference the presentation surfaces. A separate
+    // slot lets the prior frame continue while CPU packet generation waits.
+    struct SceneRecording {
+        Impl& d;
+        unsigned previous;
+        explicit SceneRecording(Impl& d) : d(d), previous(d.current) { d.current=2; }
+        ~SceneRecording() { d.current=previous; }
+        void finish() {
+            auto& slot=d.slots[2];
+            check(d.vkEndCommandBuffer(slot.cmd),"end scene commands");
+            slot.recording=false;
+            VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            info.commandBufferCount=1; info.pCommandBuffers=&slot.cmd;
+            check(d.vkQueueSubmit(d.scene_queue,1,&info,slot.fence),"submit scene");
+            ProfileScope scope(ProfileSection::FenceWait);
+            check(d.vkWaitForFences(d.device,1,&slot.fence,VK_TRUE,UINT64_MAX),"wait for scene");
+            check(d.vkResetFences(d.device,1,&slot.fence),"reset scene fence");
+        }
+    };
     void submit_current(VkSemaphore wait, VkSemaphore signal) {
         Slot& slot = slots[current];
         if (!slot.recording) cmd();
@@ -606,6 +657,7 @@ struct VulkanRenderer::Impl {
             for (auto& g : garbage) free_buffer(g.buffer);
             garbage.clear();
             free_buffer(readback);
+            free_buffer(scene_readback);
             for (auto& slot : slots) {
                 for (auto& b : slot.arena) free_buffer(b);
                 for (auto& b : slot.device_arena) free_buffer(b);
@@ -616,7 +668,7 @@ struct VulkanRenderer::Impl {
             }
             destroy_swapchain_views();
             if (swapchain) vkDestroySwapchainKHR(device, swapchain, nullptr);
-            for (auto p : {raster, binning, presenting}) if (p) vkDestroyPipeline(device, p, nullptr);
+            for (auto p : {scene, order, setup, raster, binning, presenting}) if (p) vkDestroyPipeline(device, p, nullptr);
             if (compute_layout) vkDestroyPipelineLayout(device, compute_layout, nullptr);
             if (present_layout) vkDestroyPipelineLayout(device, present_layout, nullptr);
             if (render_pass) vkDestroyRenderPass(device, render_pass, nullptr);
@@ -646,6 +698,97 @@ VulkanRenderer::VulkanRenderer(SDL_Window* window) : impl_(std::make_unique<Impl
 VulkanRenderer::~VulkanRenderer() {
     try { impl_->destroy(); } catch (...) {}
 }
+bool VulkanRenderer::scene_enabled() const noexcept { return impl_->scene != VK_NULL_HANDLE; }
+
+void VulkanRenderer::transform_scene(SceneBatch& batch) {
+    auto& d=*impl_;
+    const auto vertexBytes=batch.points.size()*sizeof(SceneVertex);
+    const auto statusBytes=(batch.faces.size()+1)*sizeof(unsigned);
+    const auto slots=batch.faces.size()/8+1;
+    const auto resultBytes=statusBytes+slots*sizeof(SceneResult);
+    batch.order.resize(batch.keys.size());
+    const auto bytes=batch.keys.size()*sizeof(unsigned);
+    batch.vertices.resize(batch.points.size());
+    batch.results.resize(batch.faces.size());
+    if(!vertexBytes || !resultBytes) return;
+    if(d.scene_readback.size<vertexBytes+resultBytes+bytes) {
+        d.free_buffer(d.scene_readback);
+        d.scene_readback=d.create_buffer(vertexBytes+resultBytes+bytes,Memory::Readback);
+    }
+    Impl::SceneRecording recording(d);
+    auto cmd=d.cmd();
+    auto upload=[&](const auto& items) {
+        const auto bytes=items.size()*sizeof(items.front());
+        auto source=d.arena(bytes), target=d.arena(bytes,true);
+        std::memcpy(source.data,items.data(),bytes);
+        VkBufferCopy copy{source.offset,target.offset,bytes};
+        d.vkCmdCopyBuffer(cmd,source.buffer,target.buffer,1,&copy);
+        return target.address;
+    };
+    auto verts=d.arena(vertexBytes+resultBytes,true);
+    d.vkCmdFillBuffer(cmd,verts.buffer,verts.offset+vertexBytes,4,0);
+    struct Push {
+        VkDeviceAddress matrices,points,faces,vertices,results,keys;
+        unsigned first,count,phase,fixed;
+    } push{upload(batch.matrices),upload(batch.points),upload(batch.faces),verts.address,
+           verts.address+vertexBytes,upload(batch.keys),0,0,0,unsigned(geometry_mode()==GeometryMode::Fixed)};
+    d.vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,d.scene);
+    for(unsigned phase=0;phase<2;++phase) {
+        d.barrier();
+        push.phase=phase;
+        const auto count=unsigned(phase?batch.faces.size():batch.points.size());
+        for(unsigned first=0;first<count;first+=128*65535) {
+            push.first=first;
+            push.count=count;
+            d.vkCmdPushConstants(cmd,d.compute_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),&push);
+            d.vkCmdDispatch(cmd,std::min(65535u,(push.count-first+127)/128),1,1);
+        }
+    }
+    // Sort while the scene is resident. The CPU receives geometry and
+    // the complete ordering table behind one fence.
+    auto a=d.arena(bytes,true), b=d.arena(bytes,true);
+    const auto keyAddress=push.keys;
+    const auto& keys=batch.keys;
+    d.vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,d.order);
+    struct OrderPush { VkDeviceAddress keys,src,dst; unsigned count,run; };
+    for(unsigned run=0; run<keys.size(); run=run?run*2:256) {
+        d.barrier();
+        OrderPush orderPush{keyAddress,a.address,b.address,unsigned(keys.size()),run};
+        d.vkCmdPushConstants(cmd,d.compute_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(orderPush),&orderPush);
+        unsigned group=run?128:256;
+        d.vkCmdDispatch(cmd,(orderPush.count+group-1)/group,1,1);
+        std::swap(a,b);
+    }
+    d.barrier();
+    VkBufferCopy copy{verts.offset,0,vertexBytes+resultBytes};
+    d.vkCmdCopyBuffer(cmd,verts.buffer,d.scene_readback.buffer,1,&copy);
+    copy={a.offset,vertexBytes+resultBytes,bytes};
+    d.vkCmdCopyBuffer(cmd,a.buffer,d.scene_readback.buffer,1,&copy);
+    recording.finish();
+    std::memcpy(batch.vertices.data(),d.scene_readback.mapped,vertexBytes);
+    auto* status=d.scene_readback.mapped+vertexBytes;
+    for(std::size_t i=0;i<batch.results.size();++i){
+        unsigned index;
+        std::memcpy(&index,status+(i+1)*4,4);
+        auto& r=batch.results[i];
+        if(index<4 || index==0xffffffffu) { r.culled=index; r.clip_mask=0; }
+        else {
+            if(index-4>=slots) throw std::runtime_error("Invalid Vulkan clip slot");
+            std::memcpy(&r,status+statusBytes+(index-4)*sizeof(SceneResult),sizeof(SceneResult));
+            if(r.count>10 || r.cuts>12)throw std::runtime_error("Invalid Vulkan clip count");
+            for(unsigned j=0;j<r.cuts;++j){
+                const auto edge=r.edges[j];
+                if((edge&15)>=4+j || ((edge>>4)&15)>=4+j || ((edge>>24)&127)>4)
+                    throw std::runtime_error("Invalid Vulkan clip edge");
+            }
+            for(unsigned j=0;j<r.count;++j)if(r.corners[j]>=4+r.cuts)
+                throw std::runtime_error("Invalid Vulkan clip corner");
+        }
+    }
+    std::memcpy(batch.order.data(),d.scene_readback.mapped+vertexBytes+resultBytes,bytes);
+}
+
+bool VulkanRenderer::triangle_setup() const noexcept { return impl_->setup != VK_NULL_HANDLE; }
 const std::string& VulkanRenderer::device_name() const { return impl_->name; }
 
 GpuBackend::Surface VulkanRenderer::create_surface(int width, int height) {
@@ -727,16 +870,7 @@ void VulkanRenderer::draw(Surface destination, Surface vram, std::span<const Gpu
     if (region.empty()) return;
     const int width = region.x1 - region.x0 + 1, height = region.y1 - region.y0 + 1;
     const int bins_x = (width + 15) / 16;
-    std::size_t overwriters = 0;
-    for (const auto& c : commands) {
-        const auto flags=c.w[GpuCommand::Flags];
-        if ((flags & 15u) <= GpuCommand::Rectangle && !(flags & (GpuCommand::Textured | GpuCommand::Blend | GpuCommand::CheckMask))) ++overwriters;
-    }
-    const bool opaque_scan=overwriters>1 && overwriters>=commands.size()/8;
-    // Opaque-heavy lists benefit from backward rejection. Textured race batches
-    // must not stall the CPU scattering large lists before it can submit work.
-    // Both paths retain the same stable order and 16x16 coverage.
-    d.tile_lists.build(commands, region, opaque_scan?1048576:32768);
+    d.tile_lists.build(commands, region);
     const auto& tiles = d.tile_lists;
     if (!tiles.offsets.back()) return;
     const bool gpu_bins=tiles.indices.empty();
@@ -747,14 +881,12 @@ void VulkanRenderer::draw(Surface destination, Surface vram, std::span<const Gpu
     auto upload = d.arena(bytes);
     // Tiny UI/VRAM batches fit in cache: a separate transfer costs more than
     // reading their upload allocation. Large batches benefit from local VRAM.
-    const bool stage = bytes > 16 * 1024;
+    const bool stage = tiles.needs_setup || bytes > 16 * 1024;
     auto local = stage ? d.arena(bytes, true) : upload;
     auto generated_bins=gpu_bins?d.arena(VkDeviceSize(tiles.offsets.back())*4,true):local;
     std::memcpy(upload.data, commands.data(), commands.size_bytes());
-    auto* b = reinterpret_cast<std::int32_t*>(upload.data + bounds_offset);
-    for (const auto& c : commands) {
-        b[0] = c.x0(); b[1] = c.y0(); b[2] = c.x1(); b[3] = c.y1(); b += 4;
-    }
+    static_assert(sizeof(GpuRect) == 4 * sizeof(std::int32_t));
+    std::memcpy(upload.data + bounds_offset, tiles.bounds.data(), tiles.bounds.size() * sizeof(GpuRect));
     std::memcpy(upload.data + offsets_offset, tiles.offsets.data(), tiles.offsets.size() * 4);
     if(!gpu_bins)std::memcpy(upload.data + bins_offset, tiles.indices.data(), tiles.indices.size() * 4);
     VkCommandBuffer cmd = d.cmd();
@@ -768,9 +900,22 @@ void VulkanRenderer::draw(Surface destination, Surface vram, std::span<const Gpu
         // Only the transfer producer and compute consumer need this dependency.
         VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         d.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                0, 1, &ready, 0, nullptr, 0, nullptr);
+    }
+    // The setup and binning passes have disjoint writes. Both feed the
+    // rasterizer through one compute dependency, without a CPU round trip.
+    if (tiles.needs_setup) {
+        struct SetupPush { VkDeviceAddress commands; std::uint32_t count, pad; };
+        d.vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,d.setup);
+        constexpr std::size_t batch = 65535u * 64;
+        for (std::size_t first=0; first<commands.size(); first+=batch) {
+            SetupPush push{local.address + first*sizeof(GpuCommand),
+                           std::uint32_t(std::min(batch,commands.size()-first)),0};
+            d.vkCmdPushConstants(cmd,d.compute_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),&push);
+            d.vkCmdDispatch(cmd,(push.count+63)/64,1,1);
+        }
     }
     if(gpu_bins){
         BinPush bin{local.address+bounds_offset,generated_bins.address,local.address+offsets_offset,
@@ -778,6 +923,8 @@ void VulkanRenderer::draw(Surface destination, Surface vram, std::span<const Gpu
         d.vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,d.binning);
         d.vkCmdPushConstants(cmd,d.compute_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(bin),&bin);
         d.vkCmdDispatch(cmd,std::uint32_t(bins_x),std::uint32_t((height+15)/16),1);
+    }
+    if (gpu_bins || tiles.needs_setup) {
         VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
         d.vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);
@@ -786,7 +933,7 @@ void VulkanRenderer::draw(Surface destination, Surface vram, std::span<const Gpu
     RasterPush push{local.address, gpu_bins?generated_bins.address:local.address + bins_offset, local.address + offsets_offset,
                     dst.buffer.address, tex.buffer.address, local.address + bounds_offset,
                     dst.width, dst.height, region.x0, region.y0, width, height, bins_x,
-                    int(!gpu_bins && opaque_scan)};
+                    int(!gpu_bins && tiles.opaque_scan)};
     d.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.raster);
     d.vkCmdPushConstants(cmd, d.compute_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     d.vkCmdDispatch(cmd, std::uint32_t((width + 15) / 16), std::uint32_t((height + 15) / 16), 1);

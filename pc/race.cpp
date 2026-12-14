@@ -305,7 +305,8 @@ RaceAction run_race(Platform& platform,const std::filesystem::path& data,const R
         // US race_cars_draw hides the ghost during countdown and draws it on
         // alternating display frames; it does not use a translucent material.
         const bool ghost_drawn=draw_ghost && pause.ghost_visible();
-        for(auto& part:parts)part.clear();std::array<unsigned,8> tasks{};unsigned task_count=0;
+        const bool gpu_scene = scene_compute() != nullptr;
+        for(auto& part:parts){part.clear();part.defer_scene(gpu_scene);}std::array<unsigned,8> tasks{};unsigned task_count=0;
         tasks[task_count++]=0;
         for(unsigned i=0;i<count;++i)if(!(i==followed_car && in_car))tasks[task_count++]=1+i;
         if(ghost_drawn)tasks[task_count++]=7;

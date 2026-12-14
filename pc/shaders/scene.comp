@@ -1,0 +1,212 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x=128) in;
+layout(push_constant) uniform Push {
+    uint64_t matrices, points, faces, vertices, results, keys;
+    uint first, count, phase, fixedMode;
+} pc;
+
+struct Matrix {
+    int r[9], t[3], planes[12];
+    int nearZ, focal, cx, cy, minX, minY, maxX, maxY;
+    int camera[3], backface, flip, clip, pad[2];
+    double affine[12], scale;
+    uint limit, bias;
+};
+struct Face { uint vertex[4], mesh, count, flags, pad; };
+struct Vertex { int x,y,z; uint xy; double fine[3]; };
+struct Result { uint culled, mask, count, cuts, corners[10], edges[12]; };
+layout(buffer_reference,std430,buffer_reference_align=8) readonly buffer Matrices { Matrix m[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Points { ivec4 p[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Faces { Face f[]; };
+layout(buffer_reference,std430,buffer_reference_align=8) buffer Vertices { Vertex v[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) buffer Results { Result o[]; };
+
+int narrow(int x) { return bitfieldExtract(x,0,16); }
+uint ratio(uint h,uint z) {
+    if(h>=z*2u) return 0x1ffffu;
+    uint shift=15u-uint(findMSB(z));
+    uint d=z<<shift, index=(d-0x7fc0u)>>7;
+    uint u=max(257u,(0x40000u/(index+256u)+1u)/2u);
+    d=(0x2000080u-d*u)>>8;
+    d=(0x80u+d*u)>>8;
+    return min(0x1ffffu,uint((uint64_t(h<<shift)*d+0x8000ul)>>16));
+}
+void transformPoint(uint id) {
+    ivec4 p=Points(pc.points).p[id];
+    Matrices ms=Matrices(pc.matrices);
+    uint m=uint(p.w);
+    ivec3 xyz;
+    Vertices vs=Vertices(pc.vertices);
+    for(int row=0;row<3;row++) {
+        int64_t s=int64_t(ms.m[m].t[row])*4096l;
+        for(int j=0;j<3;j++) s+=int64_t(ms.m[m].r[3*row+j])*p[j];
+        xyz[row]=row==1 ? -int((-s)>>12) : int(s>>12);
+        if(pc.fixedMode!=0) {
+            precise double a=ms.m[m].affine[9+row];
+            for(int j=0;j<3;j++) a+=ms.m[m].affine[3*row+j]*double(p[j]);
+            vs.v[id].fine[row]=a;
+        }
+    }
+    vs.v[id].x=xyz.x; vs.v[id].y=xyz.y; vs.v[id].z=xyz.z;
+    ivec3 q=ivec3(xyz.x,-xyz.y,xyz.z);
+    ivec3 v=clamp(q,ivec3(-32768,-32768,0),ivec3(32767,32767,65535));
+    uint h=uint(ms.m[m].focal);
+    bool error=any(notEqual(q,v)) || h>=2u*uint(v.z);
+    int64_t scale=int64_t(ratio(h,uint(v.z)));
+    ivec2 xy=ivec2(int(int64_t(v.x)*scale>>16),int(int64_t(v.y)*scale>>16))+ivec2(ms.m[m].cx,ms.m[m].cy);
+    ivec2 clipped=clamp(xy,ivec2(ms.m[m].minX,ms.m[m].minY),ivec2(ms.m[m].maxX,ms.m[m].maxY));
+    // Screen ranges fit in signed 15 bits. Bit 31 records projection failure.
+    vs.v[id].xy=(uint(clipped.x)&65535u)|((uint(clipped.y)&32767u)<<16)|
+        ((error || any(notEqual(xy,clipped))) ? 0x80000000u : 0u);
+}
+int64_t area(ivec2 a,ivec2 b,ivec2 c) {
+    return int64_t(b.x-a.x)*(c.y-a.y)-int64_t(b.y-a.y)*(c.x-a.x);
+}
+int64_t facing(ivec3 a,ivec3 b,ivec3 c) {
+    return int64_t(a.x)*(int64_t(b.y)*c.z-int64_t(b.z)*c.y)
+         + int64_t(a.y)*(int64_t(b.z)*c.x-int64_t(b.x)*c.z)
+         + int64_t(a.z)*(int64_t(b.x)*c.y-int64_t(b.y)*c.x);
+}
+int distanceTo(ivec3 v, int plane, uint m) {
+    Matrices ms=Matrices(pc.matrices);
+    if(plane==0) return v.z-ms.m[m].nearZ;
+    int64_t d=0l;
+    for(int j=0;j<3;j++) d+=int64_t(v[j])*ms.m[m].planes[(plane-1)*3+j];
+    return clamp(int(d>>12),-32768,32767);
+}
+void processFace(uint id) {
+    Face f=Faces(pc.faces).f[id];
+    uint m=f.mesh;
+    Matrices ms=Matrices(pc.matrices);
+    Vertices vs=Vertices(pc.vertices);
+    // The first word counts cuts. Each face has one status word:
+    // 0 direct, 1 culled, 2 CPU cull, 3 fully inside, 4+ clip record.
+    Uints status=Uints(pc.results);
+    Results outp=Results(pc.results+uint64_t(pc.count+1u)*4ul);
+    bool error=false, nearClip=false;
+    ivec3 pos[16];
+    ivec2 xy[4];
+    status.v[id+1]=0;
+    for(uint i=0;i<f.count;++i) {
+        uint index=f.vertex[i];
+        ivec3 v=ivec3(vs.v[index].x,vs.v[index].y,vs.v[index].z);
+        uint packed=vs.v[index].xy;
+        xy[i]=ivec2(narrow(int(packed)),bitfieldExtract(int(packed),16,15));
+        error=error || (packed>>31)!=0u;
+        nearClip=nearClip || v.z<ms.m[m].nearZ;
+        pos[i]=v;
+    }
+    // Ordering and fog use the saturated depth before clipping. Reserve
+    // an index even for rejected faces so ties keep their original order.
+    int depth=pos[0].z;
+    int64_t sum=int64_t(depth);
+    for(uint i=1;i<f.count;++i) {
+        depth=(f.flags&4u)!=0u?max(depth,pos[i].z):min(depth,pos[i].z);
+        sum+=pos[i].z;
+    }
+    double z=(f.flags&8u)!=0u?double(sum)/double(f.count):double(depth);
+    if((f.flags&16u)!=0u) z=floor(z);
+    uint bucket=uint(min(double(ms.m[m].limit),floor(clamp(z,0.0lf,65535.0lf)*ms.m[m].scale/32.0lf)));
+    Uints(pc.keys).v[f.pad]=bucket*32u+ms.m[m].bias+(f.flags>>8);
+    if((f.flags&1u)!=0u) {
+        bool reject;
+        int kind=ms.m[m].backface;
+        bool flip=ms.m[m].flip!=0;
+        if(error && kind!=0) {
+            ivec3 local[3];
+            for(int i=0;i<3;i++) {
+                ivec3 p=Points(pc.points).p[f.vertex[i]].xyz;
+                for(int j=0;j<3;j++) local[i][j]=narrow(p[j]-ms.m[m].camera[j]);
+            }
+            int signValue=int(facing(local[0],local[1],local[2])>>24);
+            if(flip && kind==1) signValue=~signValue;
+            if(flip && kind==3) signValue=-signValue;
+            reject=signValue<0;
+        } else if(nearClip) {
+            // Very large coordinates require the CPU double precision determinant.
+            if(any(greaterThan(abs(pos[0]),ivec3(100000))) ||
+               any(greaterThan(abs(pos[1]),ivec3(100000))) ||
+               any(greaterThan(abs(pos[2]),ivec3(100000)))) { status.v[id+1]=2; return; }
+            int64_t s=facing(pos[0],pos[1],pos[2]);
+            reject=flip?s>0l:s<0l;
+        } else {
+            bool quad=f.count==4;
+            int64_t a=quad?-area(xy[1],xy[2],xy[0]):area(xy[2],xy[1],xy[0]);
+            int64_t b=quad?area(xy[2],xy[0],xy[3]):a;
+            reject=flip?(a>0l && b>0l):(a<0l && b<0l);
+        }
+        if(reject) { status.v[id+1]=1; return; }
+    }
+    // The clipped FT3/FT4 path rejects common outcodes before its
+    // recursive subdivision. Preserve the PS1 entry thresholds.
+    if((f.flags&32u)!=0u) {
+        ivec2 dim=ivec2(ms.m[m].pad[0],ms.m[m].pad[1]);
+        ivec2 lo=ivec2(1023), hi=ivec2(-1024);
+        int zmin=0,zmax=0;
+        uint sharedMask=31u;
+        for(uint i=0;i<f.count;++i) {
+            int z=clamp(pos[i].z,-32768,32767);
+            lo=min(lo,xy[i]); hi=max(hi,xy[i]);
+            zmin=min(zmin,z); zmax=max(zmax,z);
+            sharedMask&=(z<ms.m[m].nearZ?1u:0u)|(xy[i].x<0?2u:0u)|(xy[i].x>dim.x?4u:0u)|
+                (xy[i].y<0?8u:0u)|(xy[i].y>dim.y?16u:0u);
+        }
+        int64_t extent=abs(area(xy[2],xy[1],xy[0]));
+        if(f.count==4) extent+=abs(area(xy[2],xy[0],xy[3]));
+        int limit=f.count==3?800:((f.flags&64u)!=0u?2048:1568);
+        bool split=error || hi.x-lo.x>1023 || hi.y-lo.y>511 || extent>=limit;
+        if(sharedMask!=0 || any(lessThanEqual(hi,ivec2(0))) || any(greaterThanEqual(lo,dim)) ||
+           (split && zmax-((zmax-zmin)>>6)<ms.m[m].nearZ)) status.v[id+1]=1;
+        else if(!split) status.v[id+1]=0xffffffffu;
+        return;
+    }
+    if((f.flags&2u)!=0u || (!nearClip && ms.m[m].clip==0)) return;
+    uint mask=0, n=f.count;
+    uint ids[10], nextIds[10];
+    for(uint i=0;i<n;++i) {
+        pos[i]=clamp(pos[i],ivec3(-32768,-32767,-32768),ivec3(32767,32768,32767));
+        ids[i]=i;
+        for(int p=0;p<5;++p) if(distanceTo(pos[i],p,m)<0) mask|=1u<<p;
+    }
+    if(mask==0) { status.v[id+1]=3; return; }
+    uint slot=atomicAdd(status.v[0],1);
+    // Exceptional batches with many intersections keep the CPU clipper.
+    if(slot>=pc.count/8u+1u) return;
+    uint cuts=0;
+    for(int p=0;p<5 && n>=3;++p) {
+        if((mask&(1u<<p))==0u) continue;
+        uint used=0;
+        for(uint i=0;i<n;++i) {
+            uint a=ids[i], b=ids[(i+1)%n];
+            int da=distanceTo(pos[a],p,m), db=distanceTo(pos[b],p,m);
+            if(da>=0) {
+                if(used==10) return;
+                nextIds[used++]=a;
+            }
+            if((da>=0)==(db>=0) || max(da,db)==0) continue;
+            if(cuts==12 || used==10) return;
+            uint inside=da>=0?a:b, outside=da>=0?b:a;
+            int di=narrow(max(da,db)), dout=narrow(min(da,db));
+            int w=int(ratio(uint(di)&65535u,uint(max(0,narrow(di-dout))))>>4);
+            ivec3 s=pos[inside]*(4096-w)+pos[outside]*w;
+            s.y=-s.y; s=clamp(s>>12,ivec3(-32768),ivec3(32767)); s.y=-s.y;
+            if(p==0) s.z=ms.m[m].nearZ;
+            pos[4+cuts]=s; nextIds[used++]=4+cuts;
+            outp.o[slot].edges[cuts++]=inside|(outside<<4)|(uint(w)<<8)|(uint(p)<<24)|(da<0?0x80000000u:0u);
+        }
+        n=used;
+        for(uint j=0;j<n;++j) ids[j]=nextIds[j];
+    }
+    status.v[id+1]=slot+4;
+    outp.o[slot].culled=0;
+    outp.o[slot].mask=mask|0x80000000u;
+    outp.o[slot].count=n; outp.o[slot].cuts=cuts;
+    for(uint i=0;i<n;++i) outp.o[slot].corners[i]=ids[i];
+}
+void main() {
+    uint i=pc.first+gl_GlobalInvocationID.x;
+    if(i>=pc.count) return;
+    if(pc.phase==0u) transformPoint(i); else processFace(i);
+}

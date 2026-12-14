@@ -17,7 +17,9 @@ struct GpuCommand {
     enum : std::uint32_t {
         Textured = 1u << 8, Raw = 1u << 9, Blend = 1u << 10, Dither = 1u << 11, Constant = 1u << 12,
         Perspective = 1u << 13, ForceMask = 1u << 14, CheckMask = 1u << 15,
-        InclusiveBc = 1u << 16, InclusiveCa = 1u << 17, InclusiveAb = 1u << 18
+        InclusiveBc = 1u << 16, InclusiveCa = 1u << 17, InclusiveAb = 1u << 18,
+        // Raw target vertices for the optional in-place triangle setup pass.
+        SetupTriangle = 1u << 19
     };
     enum : std::size_t { X0 = 0, Y0 = 1, X1 = 2, Y1 = 3, Flags = 4, Page = 5, Window = 6, Clut = 7,
                          R = 8, G = 9, B = 10, Color = 11, A0 = 12, A1 = 13, A2 = 14, A3 = 15, Data = 16, Edges = 46 };
@@ -38,6 +40,7 @@ class GpuBackend {
 public:
     using Surface = std::uint32_t; // 0 = none
     virtual ~GpuBackend() = default;
+    virtual bool triangle_setup() const noexcept { return false; }
     // A zero-filled width x height surface of 16-bit pixels.
     virtual Surface create_surface(int width, int height) = 0;
     virtual void destroy_surface(Surface) = 0;
